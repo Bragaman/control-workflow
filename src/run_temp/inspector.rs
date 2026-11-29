@@ -205,7 +205,7 @@ fn require_owner(file: &File, caller: u32, private: bool) -> Result<fs::Metadata
     Ok(meta)
 }
 
-fn open_dir(parent: libc::c_int, path: &Path, child: bool) -> Result<File> {
+pub(super) fn open_dir(parent: libc::c_int, path: &Path, child: bool) -> Result<File> {
     #[repr(C)]
     struct OpenHow {
         flags: u64,

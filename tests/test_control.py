@@ -2,6 +2,8 @@ import json
 import hashlib
 import os
 import shlex
+import socket
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -3761,6 +3763,44 @@ class ControlTests(unittest.TestCase):
         request = self.wait_completion(r)
         self.assertNotIn('keep_worktree', request)
         self.assertFalse(wt.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux temporary storage')
+    def test_complete_retries_only_temporary_cleanup_after_socket_closes(self):
+        repo, wt, run = self.code_review()
+        result = subprocess.run(
+            [str(BINARY), 'temp-exec', '--run', run['id'], '--', 'printenv', 'TMPDIR'],
+            env=self.env, check=True, capture_output=True, text=True, timeout=10,
+        )
+        scratch = Path(result.stdout.strip())
+        path = scratch / 'service.sock'
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as service:
+            # Use a short bind path and close the directory fd before cleanup
+            # so that only the bound endpoint keeps the directory busy.
+            fd = os.open(scratch, os.O_DIRECTORY)
+            try:
+                service.bind(f'/proc/self/fd/{fd}/{path.name}')
+            finally:
+                os.close(fd)
+            # A stream socket is already live before listen().
+            first = self.cli('complete', 'task1', '--commit-message', 'Save task changes', ok=False)
+            self.assertEqual(first['status'], 'done')
+            self.assertEqual(first['cleanup']['status'], 'closed')
+            self.assertEqual(first['temporary_cleanup']['status'], 'failed')
+            self.assertTrue(path.is_socket())
+        head = self.git(repo, 'rev-parse', 'HEAD')
+        self.assertFalse(wt.exists())
+        calls = self.calls()
+        # Prevent any new Git command from succeeding on retry.
+        blocker = self.root / 'bin' / 'git'
+        blocker.write_text('#!/bin/sh\nexit 99\n')
+        blocker.chmod(0o755)
+        second = self.cli('complete', 'task1')
+        self.assertEqual(second['temporary_cleanup']['items'][0]['status'], 'removed')
+        self.assertFalse(scratch.exists())
+        self.assertEqual(second['cleanup'], first['cleanup'])
+        self.assertEqual(second['git_completion'], first['git_completion'])
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(self.git(repo, 'rev-parse', 'HEAD'), head)
 
     def test_complete_main_removed_tree_close_retry_never_calls_git(self):
         repo, wt, r = self.code_review()

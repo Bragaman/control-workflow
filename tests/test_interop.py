@@ -6,6 +6,7 @@ import json
 import math
 import random
 import resource
+import shutil
 import stat
 import struct
 import os
@@ -249,6 +250,105 @@ Path(sys.argv[1]).write_text(str(child.pid))
         result = self.cli('complete', 'one', '--status', 'cancelled')
         self.assertEqual(result['temporary_cleanup']['status'], 'completed')
         self.assertFalse(scratch.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux temporary storage')
+    def test_cancel_preserves_unverifiable_socket_and_special_files(self):
+        run = self.run_ready()
+        scratch = Path(self.run_temp(run, '''
+import os, socket
+os.chdir(os.environ["TMPDIR"])
+for name, kind in (("stream", socket.SOCK_STREAM), ("dgram", socket.SOCK_DGRAM),
+                   ("seqpacket", socket.SOCK_SEQPACKET)):
+    with socket.socket(socket.AF_UNIX, kind) as endpoint:
+        endpoint.bind(name)
+print(os.getcwd())
+'''))
+        data = scratch / 'ordinary'
+        data.touch()
+        link = scratch / 'link'
+        target = self.root / 'outside'
+        target.write_text('keep')
+        link.symlink_to(target)
+        sock = scratch / 'dgram'
+        sock.chmod(0)
+        def refused(reason):
+            result = subprocess.run(self.argv('complete', 'one', '--status', 'cancelled'),
+                                    env=self.env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn(reason, json.loads(result.stdout)['temporary_cleanup']['items'][0]['error'])
+            self.assertTrue(data.is_file() and link.is_symlink() and sock.is_socket())
+        if os.geteuid() != 0:
+            refused('Не удалось проверить использование Unix-сокета')
+        sock.chmod(0o600)
+        fifo = scratch / 'fifo'
+        os.mkfifo(fifo)
+        refused('чужой файл или специальный объект')
+        self.assertTrue(fifo.is_fifo())
+        fifo.unlink()
+        (scratch / 'read-only-empty-directory').mkdir(mode=0o500)
+        result = self.cli('complete', 'one', '--status', 'cancelled')
+        self.assertEqual(result['temporary_cleanup']['items'][0]['status'], 'removed')
+        self.assertFalse(scratch.exists())
+        self.assertEqual(target.read_text(), 'keep')
+
+    @unittest.skipUnless(sys.platform == 'linux' and shutil.which('btrfs'), 'Requires Btrfs')
+    def test_cancel_empty_read_only_subvolume_and_retry_nonempty(self):
+        run = self.run_ready()
+        scratch = Path(self.run_temp(run, 'import os; print(os.environ["TMPDIR"])'))
+        if subprocess.check_output(['stat', '-f', '-c', '%T', scratch], text=True).strip() != 'btrfs':
+            self.skipTest('Temporary directory is outside Btrfs')
+        empty, occupied = scratch / 'empty', scratch / 'occupied'
+        for child in (empty, occupied):
+            subprocess.run(['btrfs', 'subvolume', 'create', child], check=True, capture_output=True)
+        marker = occupied / 'data'
+        marker.touch()
+        empty.chmod(0o500)
+        occupied.chmod(0o500)
+        try:
+            if os.geteuid() != 0:
+                result = subprocess.run(self.argv('complete', 'one', '--status', 'cancelled'),
+                                        env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertTrue(marker.is_file())
+            occupied.chmod(0o700)
+            done = self.cli('complete', 'one', '--status', 'cancelled')
+            self.assertEqual(done['temporary_cleanup']['items'][0]['status'], 'removed')
+            self.assertFalse(scratch.exists())
+        finally:
+            for child in (empty, occupied):
+                if child.exists():
+                    child.chmod(0o700)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux network namespaces')
+    def test_cancel_detects_listener_in_another_network_namespace(self):
+        namespace = ['unshare', '--user', '--map-current-user', '--net']
+        available = subprocess.run([*namespace, 'true'], capture_output=True, text=True)
+        if available.returncode:
+            self.skipTest(available.stderr.strip())
+        run = self.run_ready()
+        scratch = Path(self.run_temp(run, 'import os; print(os.environ["TMPDIR"])'))
+        with subprocess.Popen([*namespace, sys.executable, '-c', '''
+import os, socket, sys
+os.chdir(sys.argv[1])
+with socket.socket(socket.AF_UNIX) as service:
+    service.bind("peer")
+    service.listen()
+    os.chdir("/")
+    print(os.readlink("/proc/self/ns/net"), flush=True)
+    sys.stdin.buffer.read(1)
+''', str(scratch)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as peer:
+            try:
+                netns = peer.stdout.readline().strip()
+                self.assertTrue(netns and netns != os.readlink('/proc/self/ns/net'))
+                refused = subprocess.run(self.argv('complete', 'one', '--status', 'cancelled'),
+                                         env=self.env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+                self.assertIn('Unix-сокет используется', refused.stdout)
+                self.assertTrue((scratch / 'peer').is_socket())
+            finally:
+                peer.communicate(input='x', timeout=5)
+        result = self.cli('complete', 'one', '--status', 'cancelled')
+        self.assertEqual(result['temporary_cleanup']['items'][0]['status'], 'removed')
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux temporary storage')
     def test_temporary_inspector_rejects_untrusted_executable(self):

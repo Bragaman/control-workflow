@@ -42,7 +42,8 @@ mod linux {
             fd::{AsRawFd, FromRawFd, OwnedFd},
             unix::{
                 ffi::OsStrExt,
-                fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+                fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+                net::UnixDatagram,
                 process::{CommandExt, ExitStatusExt},
             },
         },
@@ -314,20 +315,228 @@ mod linux {
 
     pub(super) type FileIds = HashSet<(u64, u64)>;
 
-    fn tree_files(path: &Path, files: &mut FileIds) -> Result<()> {
-        let root = fs::metadata(path)?;
+    // Pathname AF_UNIX lookup on Linux uses the backing inode across network
+    // namespaces. A datagram probe gets EPROTOTYPE even for a bound stream
+    // that has not called listen(); a stream probe could report ECONNREFUSED.
+    fn require_orphan_socket(path: &Path) -> Result<()> {
+        let node = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_NOFOLLOW)
+            .open(path)?;
+        let meta = node.metadata()?;
+        ensure!(
+            meta.uid() == uid() && meta.file_type().is_socket(),
+            "Сокет заменён"
+        );
+        // A local kernel cannot attest to endpoints on another machine or
+        // to a different backing inode exposed by a stacked filesystem.
+        let mut fs_type = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(node.as_raw_fd(), fs_type.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error().into());
+        }
+        ensure!(
+            matches!(
+                unsafe { fs_type.assume_init() }.f_type,
+                libc::BTRFS_SUPER_MAGIC
+                    | libc::EXT4_SUPER_MAGIC
+                    | libc::XFS_SUPER_MAGIC
+                    | libc::TMPFS_MAGIC
+                    | libc::F2FS_SUPER_MAGIC
+            ),
+            "Не подтверждена локальная файловая система сокета"
+        );
+        // Pin the actual node and avoid the sockaddr_un pathname length limit.
+        let probe = UnixDatagram::unbound()?;
+        probe.set_nonblocking(true)?;
+        match probe.connect(format!("/proc/self/fd/{}", node.as_raw_fd())) {
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => Ok(()),
+            Ok(()) => bail!("Unix-сокет используется"),
+            Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => {
+                bail!("Unix-сокет используется")
+            }
+            Err(e) => Err(e).context("Не удалось проверить использование Unix-сокета"),
+        }
+    }
+
+    fn check_leaf(path: &Path, meta: &Metadata, terminal: bool) -> Result<()> {
+        ensure!(
+            meta.uid() == uid()
+                && (meta.is_file()
+                    || meta.is_symlink()
+                    || (terminal && meta.file_type().is_socket())),
+            "Временные данные содержат чужой файл или специальный объект: {}",
+            path.display()
+        );
+        if meta.file_type().is_socket() {
+            require_orphan_socket(path)
+                .with_context(|| format!("Проверка сокета {}", path.display()))?;
+        }
+        Ok(())
+    }
+
+    fn tree_files(path: &Path, files: &mut FileIds, terminal: bool) -> Result<()> {
+        let root = fs::symlink_metadata(path)?;
+        ensure!(
+            root.is_dir() && root.uid() == uid(),
+            "Чужой или заменённый каталог: {}",
+            path.display()
+        );
         files.insert((root.dev(), root.ino()));
         for entry in fs::read_dir(path)? {
+            let path = entry?.path();
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                tree_files(&path, files, terminal)?;
+            } else {
+                check_leaf(&path, &meta, terminal)?;
+                if terminal {
+                    files.insert((meta.dev(), meta.ino()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+        let from = CString::new(from.as_os_str().as_bytes())?;
+        let to = CString::new(to.as_os_str().as_bytes())?;
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    // Only rmdir can remove a directory. Claim each leaf by rename before
+    // its final check, so an unlink/rebind at the old name cannot cause a
+    // live replacement to be unlinked. Never recursively drop the staging
+    // directory: a failed restoration or an interruption may leave data in it.
+    fn remove_terminal_tree(path: &Path, directory: &Value, files: &FileIds) -> Result<()> {
+        let dir = super::inspector::open_dir(libc::AT_FDCWD, path, false)?;
+        let root = dir.metadata()?;
+        ensure!(
+            root.uid() == uid() && identity(&root) == *directory,
+            "Временный каталог заменён перед удалением"
+        );
+        remove_volume_contents(&dir, files)?;
+        fs::remove_dir(path)?;
+        Ok(())
+    }
+
+    // A nested Btrfs subvolume has a separate device ID even when it is not a
+    // mount. Keep the atomic rename on the filesystem that owns each entry.
+    fn remove_volume_contents(dir: &File, files: &FileIds) -> Result<()> {
+        let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        // The caller removes an empty volume from its writable parent.
+        // If a new entry appears after this check, rmdir will refuse it.
+        if fs::read_dir(&parent)?.next().transpose()?.is_none() {
+            return Ok(());
+        }
+        let stage = tempfile::Builder::new()
+            .prefix(".unlink-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)?
+            .keep();
+        let stage_dir = super::inspector::open_dir(
+            dir.as_raw_fd(),
+            Path::new(stage.file_name().unwrap()),
+            true,
+        )?;
+        let stage_meta = stage_dir.metadata()?;
+        let stage_fd_path = PathBuf::from(format!("/proc/self/fd/{}", stage_dir.as_raw_fd()));
+        let result = remove_children(
+            dir,
+            &stage_fd_path,
+            (stage_meta.dev(), stage_meta.ino()),
+            files,
+        )
+        .with_context(|| format!("Уборка через {}", stage.display()));
+        let empty = fs::remove_dir(&stage);
+        result?;
+        empty?;
+        Ok(())
+    }
+
+    fn remove_children(
+        dir: &File,
+        stage: &Path,
+        stage_id: (u64, u64),
+        files: &FileIds,
+    ) -> Result<()> {
+        let parent = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+        for entry in fs::read_dir(&parent)? {
             let entry = entry?;
-            let meta = fs::symlink_metadata(entry.path())?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            let expected = (meta.dev(), meta.ino());
+            if expected == stage_id {
+                continue;
+            }
             ensure!(
-                meta.uid() == uid() && (meta.is_dir() || meta.is_file() || meta.is_symlink()),
-                "Временные данные содержат чужой файл или специальный объект: {}",
-                entry.path().display()
+                meta.uid() == uid() && files.contains(&expected),
+                "Появился непроверенный объект {}",
+                path.display()
             );
             if meta.is_dir() {
-                tree_files(&entry.path(), files)?;
+                let child = super::inspector::open_dir(
+                    dir.as_raw_fd(),
+                    Path::new(&entry.file_name()),
+                    true,
+                )?;
+                let child_meta = child.metadata()?;
+                ensure!(
+                    (child_meta.dev(), child_meta.ino()) == expected,
+                    "Каталог заменён перед удалением"
+                );
+                if meta.dev() == stage_id.0 {
+                    remove_children(&child, stage, stage_id, files)?;
+                } else {
+                    remove_volume_contents(&child, files)?;
+                }
+                // Moving a directory to another parent needs write access to
+                // update "..", even for an empty read-only directory. A fresh
+                // sibling name keeps that operation on the same parent.
+                let slot = parent.join(format!(".rmdir-{}", uuid::Uuid::new_v4()));
+                unlink_checked(&path, &slot, expected)?;
+            } else {
+                unlink_checked(&path, &stage.join(entry.file_name()), expected)?;
             }
+        }
+        Ok(())
+    }
+
+    fn unlink_checked(path: &Path, slot: &Path, expected: (u64, u64)) -> Result<()> {
+        rename_new(path, slot)?;
+        let checked = (|| -> Result<()> {
+            let moved = fs::symlink_metadata(slot)?;
+            ensure!(
+                (moved.dev(), moved.ino()) == expected,
+                "Объект заменён перед удалением"
+            );
+            if moved.is_dir() && moved.uid() == uid() {
+                fs::remove_dir(slot)?;
+            } else {
+                check_leaf(slot, &moved, true)?;
+                fs::remove_file(slot)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked {
+            rename_new(slot, path).with_context(|| {
+                format!(
+                    "{error:#}; перемещённый объект сохранён в {}",
+                    slot.display()
+                )
+            })?;
+            return Err(error).with_context(|| format!("Объект {}", path.display()));
         }
         Ok(())
     }
@@ -728,29 +937,34 @@ mod linux {
         }
         let mut files = FileIds::new();
         if locked {
-            tree_files(&path, &mut files)?;
+            tree_files(&path, &mut files, terminal)?;
         }
         if !locked || in_use(c, &path, &record, &files)? {
             if locked && path == temp.quarantined {
-                fs::rename(&temp.quarantined, &temp.path)?;
+                rename_new(&temp.quarantined, &temp.path)?;
             }
             touch(&lease)?;
             ensure!(!terminal, "Временный каталог ещё используется");
             return Ok("in_use");
         }
         if path == temp.path {
-            fs::rename(&path, &temp.quarantined)?;
+            rename_new(&path, &temp.quarantined)?;
         }
         // Check again under the quarantine name. New opens by the original
         // path cannot race deletion, and existing descriptors follow the rename.
         let leases = (|| {
+            if terminal {
+                check_mounts(&temp.quarantined)?;
+                files.clear();
+                tree_files(&temp.quarantined, &mut files, true)?;
+            }
             if in_use(c, &temp.quarantined, &record, &files)? {
                 return Ok(None);
             }
             kernel_leases(&temp.quarantined)
         })();
         if !matches!(leases, Ok(Some(_))) {
-            fs::rename(&temp.quarantined, &temp.path)?;
+            rename_new(&temp.quarantined, &temp.path)?;
             leases?;
             touch(&lease)?;
             ensure!(!terminal, "Временный каталог ещё используется");
@@ -769,12 +983,26 @@ mod linux {
         {
             // A killed supervisor could not record when it stopped. The first
             // confirmed idle observation starts the retention period.
-            fs::rename(&temp.quarantined, &temp.path)?;
+            rename_new(&temp.quarantined, &temp.path)?;
             touch(&lease)?;
             fs::remove_dir_all(temp.path.join(".active"))?;
             return Ok("recent");
         }
-        fs::remove_dir_all(&temp.quarantined)?;
+        if terminal {
+            if let Err(error) =
+                remove_terminal_tree(&temp.quarantined, &record["directory"], &files)
+            {
+                rename_new(&temp.quarantined, &temp.path).with_context(|| {
+                    format!(
+                        "{error:#}; не удалось вернуть каталог {}",
+                        temp.quarantined.display()
+                    )
+                })?;
+                return Err(error);
+            }
+        } else {
+            fs::remove_dir_all(&temp.quarantined)?;
+        }
         Ok("removed")
     }
 
@@ -890,7 +1118,7 @@ mod linux {
         };
 
         let mut files = FileIds::new();
-        tree_files(&old_slot, &mut files)?;
+        tree_files(&old_slot, &mut files, false)?;
         if check_visibility(s(&record, "pid_namespace")).is_ok()
             && processes(&old_slot, &record, &files)?
                 .iter()
@@ -1043,6 +1271,42 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn replaced_socket_is_restored_after_atomic_claim() {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join("worker");
+            let slot = root.path().join("claimed");
+            let old = UnixDatagram::bind(&path).unwrap();
+            drop(old);
+            let meta = fs::symlink_metadata(&path).unwrap();
+            // Keep the old inode linked so the replacement cannot reuse its number.
+            fs::rename(&path, root.path().join("previous")).unwrap();
+            let live = UnixDatagram::bind(&path).unwrap();
+            assert!(unlink_checked(&path, &slot, (meta.dev(), meta.ino())).is_err());
+            assert!(!slot.exists());
+            let client = UnixDatagram::unbound().unwrap();
+            client.send_to(b"x", &path).unwrap();
+            assert_eq!(live.recv(&mut [0]).unwrap(), 1);
+        }
+
+        #[test]
+        fn empty_read_only_volume_does_not_need_a_staging_directory() {
+            let root = tempfile::tempdir().unwrap();
+            let dir = File::open(root.path()).unwrap();
+            dir.set_permissions(fs::Permissions::from_mode(0o500))
+                .unwrap();
+            remove_volume_contents(&dir, &FileIds::new()).unwrap();
+        }
+
+        #[test]
+        fn foreign_regular_file_fails_the_leaf_owner_check() {
+            let path = Path::new("/proc/version");
+            let meta = fs::metadata(path).unwrap();
+            if meta.uid() != uid() {
+                assert!(check_leaf(path, &meta, true).is_err());
+            }
+        }
 
         #[test]
         fn expires_at_exactly_24_hours() {
