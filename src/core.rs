@@ -956,6 +956,7 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
                         .collect::<Result<Vec<_>>>()?
                 );
             }
+            review::validate_artifacts(c, &r)?;
             c.update(&mut r, &mut t)?;
             let mut agent_review = Value::Null;
             if t["agent_review_policy"] == "auto" {

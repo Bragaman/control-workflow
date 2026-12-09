@@ -1310,6 +1310,201 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.cli('complete', 'task1')['status'], 'done')
         self.assertIn('legacy', self.cli('review-show', '--run', r['id'], ok=False)['error'])
 
+    def test_review_mutable_inputs_rejected_before_pending(self):
+        r = self.review()
+        directory = self.root / 'runs' / r['id']
+        names = ('state.json', 'agent-review.json', 'launcher.log', 'completion-request.json',
+                 'completion-request.log', 'git-completion.json', 'worktree-cleanup.json', 'git-completion.md',
+                 'reviewer-pane-cleanup.json', 'workflow-temp.json', 'agent-review-error.json')
+        alias = self.root / 'run-alias'; alias.symlink_to(directory, target_is_directory=True)
+        for name in names:
+            for path in (directory / name, alias / name,
+                         directory / '..' / r['id'] / name,
+                         Path(os.path.relpath(directory / name))):
+                with self.subTest(path=path):
+                    error = self.cli('review-request', '--run', r['id'],
+                                     '--artifact', str(path), ok=False)['error']
+                    self.assertIn(str(directory / name), error)
+                    self.assertIn('неизменяемую копию', error)
+                    self.assertFalse((directory / 'agent-review.json').exists())
+                    self.assertFalse((directory / 'reviews').exists())
+        for path in (directory, directory.parent):
+            error = self.cli('review-request', '--run', r['id'],
+                             '--artifact', str(path), ok=False)['error']
+            self.assertIn(str(directory / 'state.json'), error)
+        self.create('auto', '--agent-review-policy', 'auto')
+        auto = self.start('auto')
+        auto_dir = self.root / 'runs' / auto['id']
+        report = self.root / 'report.md'; report.write_text('Saved result')
+        error = self.cli('finish', '--run', auto['id'], '--report', str(report),
+                         '--artifact', str(auto_dir), ok=False)['error']
+        self.assertIn(str(auto_dir / 'state.json'), error)
+        self.assertEqual(self.cli('run', auto['id'])['status'], 'running')
+        self.assertEqual((auto_dir / 'result.md').read_text(), 'Saved result')
+        self.assertFalse((auto_dir / 'agent-review.json').exists())
+        self.assertFalse((auto_dir / 'reviews').exists())
+        fixed = self.root / 'git-completion.json'; fixed.write_text('Frozen evidence')
+        out = self.cli('finish', '--run', auto['id'], '--report', str(report), '--artifact', str(fixed))
+        self.assertEqual(out['agent_review']['status'], 'pending')
+        self.assertEqual(out['agent_review']['id'], self.cli('review-request', '--run', auto['id'])['id'])
+
+    def test_review_mutable_request_preserves_candidate_and_partial_failure(self):
+        r = self.review()
+        directory = self.root / 'runs' / r['id']
+        before = (directory / 'state.json').read_bytes()
+        bad = directory / 'git-completion.json'
+        for _ in range(2):
+            error = self.cli('review-request', '--run', r['id'], '--artifact', str(bad), ok=False)
+            self.assertIn(str(bad), error['error'])
+            self.assertEqual((directory / 'state.json').read_bytes(), before)
+            self.assertFalse((directory / 'agent-review.json').exists())
+        missing = directory / 'missing' / '..'
+        self.cli('review-request', '--run', r['id'], '--artifact', str(missing), ok=False)
+        # The existing generic missing-file behavior persists its input; restore the fixture.
+        state = json.loads((directory / 'state.json').read_text()); state['review_artifacts'] = []
+        (directory / 'state.json').write_text(json.dumps(state))
+        frozen = self.root / 'evidence' / 'git-completion.json'
+        frozen.parent.mkdir(); frozen.write_text('Historical publication')
+        history = directory / 'agent-review.json'
+        blocker = directory / 'reviews'; blocker.write_text('Block snapshot writes')
+        self.cli('review-request', '--run', r['id'], '--artifact', str(frozen.parent), ok=False)
+        self.assertEqual((directory / 'result.md').read_text(), 'Проверенный результат')
+        self.assertFalse(history.exists())
+        blocker.unlink()
+        a = self.cli('review-request', '--run', r['id'])
+        self.assertEqual(a['id'], self.cli('review-request', '--run', r['id'])['id'])
+        self.assertEqual(len(json.loads(history.read_text())['attempts']), 1)
+        error = self.cli('review-request', '--run', r['id'], '--artifact', str(bad), ok=False)
+        self.assertIn(str(bad), error['error'])
+        self.assertEqual(a['id'], self.cli('review-request', '--run', r['id'])['id'])
+        self.cli('review-read', '--run', r['id'], '--id', a['id'])
+        frozen.write_text('Real change')
+        self.assertTrue(self.cli('review-show', '--run', r['id'])['attempts'][-1]['stale'])
+
+    def test_review_mutable_symlinks_frozen_copy_and_complete(self):
+        repo, wt, r = self.code_review()
+        self.cli('task-set', 'task1', '--agent-review-policy', 'auto')
+        directory = self.root / 'runs' / r['id']
+        frozen = self.root / 'evidence' / 'git-completion.json'
+        frozen.parent.mkdir(); frozen.write_text('Historical publication')
+        file_link = self.root / 'service-link'; file_link.symlink_to(directory / 'state.json')
+        dir_link = self.root / 'run-link'; dir_link.symlink_to(directory, target_is_directory=True)
+        a = self.cli('review-request', '--run', r['id'], '--artifact', str(frozen.parent),
+                     '--artifact', str(file_link), '--artifact', str(dir_link))
+        files = self.cli('review-read', '--run', r['id'], '--id', a['id'], '--section', 'files')
+        self.assertEqual(files[str(file_link)]['kind'], 'symlink')
+        self.assertEqual(files[str(dir_link)]['kind'], 'symlink')
+        self.assertNotIn(str(directory / 'state.json'), files)
+        self.cli('review-claim', '--run', r['id'], '--id', a['id'], '--actor', 'agent')
+        verdict = self.root / 'verdict.json'
+        verdict.write_text(json.dumps(dict(version=a['version'], status='passed', conclusion='OK',
+            findings=[], suggestions=[], evidence=['Checked'], limitations=[])))
+        self.cli('review-conclude', '--run', r['id'], '--id', a['id'], '--actor', 'agent', '--result', str(verdict))
+        self.cli('review-release', '--run', r['id'], '--id', a['id'], '--actor', 'agent', '--evidence', 'Finished')
+        self.assertFalse(self.cli('review-show', '--run', r['id'])['attempts'][-1]['stale'])
+        frozen.write_text('Real change')
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes', ok=False)
+        self.assertTrue(wt.exists())
+        frozen.write_text('Historical publication')
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes')
+        self.assertFalse(self.cli('review-show', '--run', r['id'])['attempts'][-1]['stale'])
+        self.assertTrue((directory / 'git-completion.json').exists())
+        self.assertTrue((directory / 'worktree-cleanup.json').exists())
+        self.assertEqual((repo / 'added.txt').read_text(), 'task artifact')
+
+    def test_review_mutable_completion_log_and_background_retry(self):
+        repo, wt, r = self.code_review(remote=True)
+        self.cli('task-set', 'task1', '--agent-review-policy', 'auto')
+        directory = self.root / 'runs' / r['id']
+        service = directory / 'completion-request.log'; service.write_text('Prior output')
+        error = self.cli('review-request', '--run', r['id'], '--artifact', str(service), ok=False)['error']
+        self.assertIn(str(service), error)
+        self.assertFalse((directory / 'agent-review.json').exists())
+        frozen = self.root / 'completion-request.log'; frozen.write_text(service.read_text())
+        a = self.cli('review-request', '--run', r['id'], '--artifact', str(frozen))
+        self.cli('review-claim', '--run', r['id'], '--id', a['id'], '--actor', 'agent')
+        verdict = self.root / 'verdict.json'
+        verdict.write_text(json.dumps(dict(version=a['version'], status='passed', conclusion='OK',
+            findings=[], suggestions=[], evidence=['Checked'], limitations=[])))
+        self.cli('review-conclude', '--run', r['id'], '--id', a['id'], '--actor', 'agent', '--result', str(verdict))
+        self.cli('review-release', '--run', r['id'], '--id', a['id'], '--actor', 'agent', '--evidence', 'Finished')
+        hook = self.root / 'origin.git/hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n'); hook.chmod(0o755)
+        self.env['HERDR_PANE_ID'] = 'w7:p1'
+        self.assertEqual(self.cli('complete', 'task1', '--commit-message', 'Save task changes')['status'],
+                         'completion_requested')
+        self.wait_completion(r, 'failed')
+        deadline = time.monotonic() + 3
+        while service.read_text() == 'Prior output' and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertNotEqual(service.read_text(), 'Prior output')
+        self.assertEqual(frozen.read_text(), 'Prior output')
+        self.assertTrue(wt.exists())
+        hook.unlink(); del self.env['HERDR_PANE_ID']
+        self.assertEqual(self.cli('complete', 'task1')['status'], 'done')
+        self.assertFalse(wt.exists())
+        self.assertFalse(self.cli('review-show', '--run', r['id'])['attempts'][-1]['stale'])
+
+    def test_review_mutable_launcher_log_during_finish(self):
+        self.create('task1', '--agent-review-policy', 'auto')
+        gate = self.root / 'start-gate'
+        self.addCleanup(gate.touch)
+        self.env['FAKE_START_GATE'] = str(gate)
+        run = self.cli('start', 'task1')['run']
+        deadline = time.monotonic() + 3
+        while not gate.with_suffix('.entered').exists():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        directory = self.root / 'runs' / run
+        service = directory / 'launcher.log'
+        original = service.read_bytes()
+        report = self.root / 'report.md'; report.write_text('Quick worker finished')
+        error = self.cli('finish', '--run', run, '--report', str(report),
+                         '--artifact', str(service), ok=False)['error']
+        self.assertIn(str(service), error)
+        self.assertEqual(self.cli('run', run)['status'], 'launching')
+        self.assertEqual((directory / 'result.md').read_text(), 'Quick worker finished')
+        self.assertFalse((directory / 'agent-review.json').exists())
+        frozen = self.root / 'launcher.log'; frozen.write_bytes(original)
+        a = self.cli('finish', '--run', run, '--report', str(report),
+                     '--artifact', str(frozen))['agent_review']
+        self.assertEqual(a['id'], self.cli('review-request', '--run', run)['id'])
+        self.cli('review-claim', '--run', run, '--id', a['id'], '--actor', 'agent')
+        verdict = self.root / 'verdict.json'
+        verdict.write_text(json.dumps(dict(version=a['version'], status='passed', conclusion='OK',
+            findings=[], suggestions=[], evidence=['Checked'], limitations=[])))
+        self.cli('review-conclude', '--run', run, '--id', a['id'], '--actor', 'agent', '--result', str(verdict))
+        self.cli('review-release', '--run', run, '--id', a['id'], '--actor', 'agent', '--evidence', 'Finished')
+        gate.touch(); self.wait_launcher(run)
+        self.assertNotEqual(service.read_bytes(), original)
+        self.assertEqual(frozen.read_bytes(), original)
+        self.assertFalse(self.cli('review-show', '--run', run)['attempts'][-1]['stale'])
+        self.assertEqual(self.cli('complete', 'task1')['status'], 'done')
+        self.assertFalse(self.cli('review-show', '--run', run)['attempts'][-1]['stale'])
+
+    def test_review_mutable_manual_finish_and_saved_legacy_inputs(self):
+        self.create('task1', '--agent-review-policy', 'manual')
+        r = self.start()
+        directory = self.root / 'runs' / r['id']
+        # Even a final symlink at the service location will be replaced by CLI writes.
+        service = directory / 'git-completion.json'
+        target = self.root / 'target.json'; target.write_text('{}')
+        service.symlink_to(target)
+        report = self.root / 'report.md'; report.write_text('Saved result')
+        error = self.cli('finish', '--run', r['id'], '--report', str(report),
+                         '--artifact', str(service), ok=False)['error']
+        self.assertIn(str(service), error)
+        self.assertEqual((directory / 'result.md').read_text(), 'Saved result')
+        self.assertEqual(self.cli('run', r['id'])['status'], 'running')
+        self.assertFalse((directory / 'agent-review.json').exists())
+        self.cli('finish', '--run', r['id'], '--report', str(report))
+        # Legacy persisted inputs still pass through the same validation on request.
+        state_file = directory / 'state.json'
+        state = json.loads(state_file.read_text()); state['review_artifacts'] = [str(service)]
+        state_file.write_text(json.dumps(state))
+        self.assertIn(str(service), self.cli('review-request', '--run', r['id'], ok=False)['error'])
+        self.assertFalse((directory / 'agent-review.json').exists())
+
     def test_agent_review_stale_pending_and_symlink(self):
         self.create()
         r = self.start()
