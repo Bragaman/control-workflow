@@ -1585,7 +1585,7 @@ class ControlTests(unittest.TestCase):
         r = self.start()
         assignment = (self.root / 'runs' / r['id'] / 'assignment.md').read_text()
         for value in ('Проверить', 'Проверки проходят', 'Проект: lab (', r['id'],
-                      'docs/worker.md', 'docs/planning.md', '--state-root', '--bindings-root'):
+                      'docs/worker.md', '--state-root', '--bindings-root'):
             self.assertIn(value, assignment)
         report = self.root / 'report.md'; report.write_text('Ready for review')
         out = self.cli('finish', '--run', r['id'], '--report', str(report))

@@ -17,12 +17,11 @@ docs/control-entry.md; известный контракт повторно чи
 и агентского ревью (включая pending auto) — review; для памяти — memory; для сверки — sync; для обновления программы — update;
 для приёмки/отмены по поручению пользователя — complete.
 
-План покажи в чате и сохрани до работы по docs/planning.md. Исполнитель читает
-assignment.md и docs/worker.md, сохраняет артефакты и результат через finish.
-Длительное ожидание, выбор контекста и повтор проверок — по docs/worker.md.
-Самостоятельный finish оставляет review. При auto исполнитель сразу выполняет
-handoff через свежего subagent по docs/agent-review.md до итогового ответа;
-complete требует поручения пользователя.
+План — по docs/planning.md. Исполнитель начинает с assignment.md и
+docs/worker.md; процедуры читает по указанным там условиям до действия.
+Сдача и auto-ревью — по docs/worker-result.md и docs/agent-review.md.
+Самостоятельные finish и passed оставляют review; merge, push и complete
+требуют явного поручения пользователя.
 
 Изменения кода выполняй в worktree задачи (--code); чтение и применение готовых
 настроек — --no-code. Постоянные настройки хоста ссылаются на исходный checkout.

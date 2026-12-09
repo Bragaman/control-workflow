@@ -263,7 +263,13 @@ pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -
         }
         repos.push(json!({"path":wt,"repository":item["repository"],"head":head,"base":base,"status":git(&["status","--porcelain=v1","--untracked-files=all"])? ,"diff":git(&["diff","--binary",&base,"--"])?}));
     }
-    for name in ["worker.md", "agent-review.md"] {
+    for name in [
+        "worker.md",
+        "worker-operations.md",
+        "worker-result.md",
+        "planning.md",
+        "agent-review.md",
+    ] {
         let file = c.program.join("docs").join(name);
         if file.exists() {
             capture(&file, &mut files, destination)?;
@@ -732,6 +738,9 @@ fn read_section(c: &Context, a: &Value, args: &Value) -> Result<Value> {
                                 "AGENTS.md",
                                 "CLAUDE.md",
                                 "worker.md",
+                                "worker-operations.md",
+                                "worker-result.md",
+                                "planning.md",
                                 "agent-review.md",
                             ]
                             .contains(&n)

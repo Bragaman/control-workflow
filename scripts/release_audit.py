@@ -9,7 +9,7 @@ import re
 import subprocess
 from urllib.parse import unquote, urlsplit
 
-DOCS = ('worker', 'planning', 'control-entry', 'git-policy', 'recovery', 'runtime-layout',
+DOCS = ('worker', 'worker-operations', 'worker-result', 'planning', 'control-entry', 'git-policy', 'recovery', 'runtime-layout',
         'agent-review', 'install', 'architecture', 'compatibility', 'questions', 'task-profile',
         'model-policy', 'schedules')
 SKILLS = ('list', 'project', 'task', 'start', 'review', 'complete', 'git-publish', 'memory', 'sync', 'update')

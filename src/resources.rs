@@ -56,6 +56,14 @@ pub const FILES: &[(&str, &str)] = &[
     ),
     ("docs/worker.md", include_str!("../docs/worker.md")),
     (
+        "docs/worker-operations.md",
+        include_str!("../docs/worker-operations.md"),
+    ),
+    (
+        "docs/worker-result.md",
+        include_str!("../docs/worker-result.md"),
+    ),
+    (
         "skills/control-git-publish/SKILL.md",
         include_str!("../skills/control-git-publish/SKILL.md"),
     ),

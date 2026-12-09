@@ -1602,23 +1602,15 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
             String::new()
         };
         format!(
-            "{}\nПри восстановлении сначала прочитай checkpoint.md предыдущего запуска, затем state.json, questions.json, progress.md и result.md.{}",
+            "{}\nВосстановление с checkpoint.md — по worker.md.{}",
             old_dir.display(),
             feedback
         )
     } else {
         "нет".into()
     };
-    let temporary = if cfg!(target_os = "linux") {
-        format!(
-            "Сборки и тяжёлые проверки запускай через команду панели с подкомандой `temp-exec --run {} -- КОМАНДА АРГУМЕНТЫ`. Для временных файлов используй выданный TMPDIR.\n",
-            s(r, "id")
-        )
-    } else {
-        String::new()
-    };
     Ok(format!(
-        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}; выбор: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}\nЗавершение Git: {}; контракт: {}\nПриёмка: {}.\nПолитика агентского ревью: {}.\n\nДо работы прочитай контракт исполнителя: {}.\nПравила планирования: {}.\nПрочитай {}, если он есть; иначе {}.\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n{temporary}\nКоманда панели (из любого cwd): {}\n",
+        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}.\n\nДо работы прочитай контракт исполнителя: {}.\nПлан: {} (если отсутствует, составь по worker.md).\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
         s(t, "id"),
         s(t, "title"),
         s(t, "goal"),
@@ -1628,24 +1620,16 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
         s(r, "id"),
         s(r, "adapter"),
         r["profile"].as_str().unwrap_or("legacy"),
-        r["model_selection"],
         s(r, "model"),
         s(r, "reasoning_effort"),
         s(t, "project"),
         c.path("projects", s(t, "project"))?.display(),
         r["worktrees"],
         s(t, "git_mode"),
-        c.program.join("docs/git-policy.md").display(),
         s(t, "reviewer"),
         t["agent_review_policy"].as_str().unwrap_or("manual"),
         c.program.join("docs/worker.md").display(),
-        c.program.join("docs/planning.md").display(),
         dir.join("plan.md").display(),
-        c.root
-            .join("tasks")
-            .join(s(t, "id"))
-            .join("plan.md")
-            .display(),
         previous,
         dir.display(),
         entry_command(c)

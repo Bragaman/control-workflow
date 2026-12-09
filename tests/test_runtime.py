@@ -18,6 +18,38 @@ class RuntimeTests(unittest.TestCase):
     wait_run = fixture.ControlTests.wait_run
     calls = fixture.ControlTests.calls
 
+    def test_worker_stage_procedures_are_packaged_frozen_and_stale_on_change(self):
+        install = self.root / 'program'
+        self.cli('--state-root', str(self.root / 'package-state'),
+                 '--bindings-root', str(self.root / 'package-bindings'),
+                 'package', '--prefix', str(install))
+        self.env['CONTROL_WORKFLOW_PROGRAM'] = str(install)
+        self.create('task1', '--no-code')
+        plan = self.root / 'tasks/task1/plan.md'
+        plan.parent.mkdir(exist_ok=True)
+        plan.write_text('Постановка: assignment.md; шаг: проверить')
+        run = self.start()
+        directory = self.root / 'runs' / run['id']
+        self.assertEqual((directory / 'plan.md').read_text(), plan.read_text())
+        assignment = (directory / 'assignment.md').read_text()
+        self.assertEqual(assignment.count('Проверки проходят'), 1)
+        self.assertIn('Приёмка: user', assignment)
+        report = self.root / 'report.md'
+        report.write_text('Результат')
+        review = self.cli('finish', '--run', run['id'], '--report', str(report))['agent_review']
+        args = ['--run', run['id'], '--id', review['id']]
+        entry = self.cli('review-read', *args)
+        # Stage procedures must survive removal/change of the live installation.
+        for name in ('worker.md', 'worker-operations.md', 'worker-result.md', 'planning.md'):
+            source = install / 'docs' / name
+            self.assertTrue(source.is_file())
+            self.assertIn(str(source), entry['files'])
+        source = install / 'docs/worker-result.md'
+        frozen = self.cli('review-read', *args, '--section', 'blob', '--path', str(source))
+        source.write_text('Changed live instruction')
+        self.assertEqual(frozen, self.cli('review-read', *args, '--section', 'blob', '--path', str(source)))
+        self.assertTrue(self.cli('review-show', '--run', run['id'], '--latest')['attempts'][-1]['stale'])
+
     def test_two_states_from_arbitrary_cwd_and_cli_precedence(self):
         second = self.root / 'second'
         argv = [str(BINARY), '--state-root', str(second)]
