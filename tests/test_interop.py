@@ -612,6 +612,45 @@ with socket.socket(socket.AF_UNIX) as service:
         self.assertEqual(client.call('memory-add', {'project': 'demo', 'title': 'Native', 'text': 'Straße'})[1], False)
         self.assertEqual(client.call('memory-list', {'project': 'demo', 'query': 'STRASSE', 'limit': 10})[0]['total'], 1)
 
+    def test_mutable_review_request_matches_cli_and_warm_mcp(self):
+        run = self.run_ready('--agent-review-policy', 'manual')
+        report = self.root / 'report.md'; report.write_text('Saved result')
+        self.cli('finish', '--run', run['id'], '--report', str(report))
+        directory = self.state / 'runs' / run['id']
+        before = (directory / 'state.json').read_bytes()
+        client = Client(Path(BINARY).resolve(), self.args, self.env)
+        self.addCleanup(client.close)
+        bad = str(directory / 'git-completion.json')
+        native = subprocess.run(self.argv('review-request', '--run', run['id'], '--artifact', bad),
+                                env=self.env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(native.returncode, 1)
+        response, failed = client.call('review-request', {'run': run['id'], 'artifact': [bad]})
+        self.assertTrue(failed, response)
+        self.assertEqual(response['error'], json.loads(native.stdout)['error'])
+        self.assertEqual((directory / 'state.json').read_bytes(), before)
+        self.assertFalse((directory / 'agent-review.json').exists())
+        frozen = self.root / 'git-completion.json'; frozen.write_text('Frozen evidence')
+        attempt, failed = client.call('review-request', {'run': run['id'], 'artifact': [str(frozen)]})
+        self.assertFalse(failed, attempt)
+        self.assertEqual(self.cli('review-request', '--run', run['id'])['id'], attempt['id'])
+        entry, failed = client.call('review-read', {'run': run['id'], 'id': attempt['id']})
+        self.assertFalse(failed, entry)
+        self.assertEqual(entry['version'], attempt['version'])
+
+    def test_mutable_auto_finish_via_mcp_preserves_result(self):
+        run = self.run_ready('--agent-review-policy', 'auto')
+        report = self.root / 'report.md'; report.write_text('Saved result')
+        directory = self.state / 'runs' / run['id']
+        client = Client(Path(BINARY).resolve(), self.args, self.env)
+        self.addCleanup(client.close)
+        response, failed = client.call('finish', {'run': run['id'], 'report': str(report),
+                                                'artifact': [str(directory)]})
+        self.assertTrue(failed, response)
+        self.assertIn(str(directory / 'state.json'), response['error'])
+        self.assertEqual(self.cli('run', run['id'])['status'], 'running')
+        self.assertEqual((directory / 'result.md').read_text(), 'Saved result')
+        self.assertFalse((directory / 'agent-review.json').exists())
+
     def test_halfway_snapshot_can_cross_cli_and_mcp(self):
         run = self.run_ready()
         project_file = self.state / 'projects/demo.json'

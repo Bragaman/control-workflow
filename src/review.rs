@@ -164,6 +164,49 @@ fn artifact(file: &Path, files: &mut Value, dest: Option<&Path>) -> Result<()> {
     }
     Ok(())
 }
+/// Compare storage locations, preserving the snapshot's final-symlink semantics.
+/// Include future service files: a directory must not become stale when they appear.
+pub fn validate_artifacts(c: &Context, r: &Value) -> Result<()> {
+    let state = c.run_file(s(r, "id"))?;
+    let dir = crate::config::location(state.parent().unwrap())?;
+    for value in strings(&r["review_artifacts"]) {
+        let path = crate::config::absolute(&value)?;
+        let is_directory = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta.is_dir(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
+        };
+        let normalized = if is_directory {
+            crate::config::location(&path)?
+        } else if let Some(name) = path.file_name() {
+            crate::config::location(path.parent().unwrap())?.join(name)
+        } else {
+            crate::config::location(&path)?
+        };
+        for name in [
+            "state.json",
+            "launcher.log",
+            "agent-review.json",
+            "completion-request.json",
+            "completion-request.log",
+            "git-completion.json",
+            "worktree-cleanup.json",
+            "git-completion.md",
+            "reviewer-pane-cleanup.json",
+            "workflow-temp.json",
+            "agent-review-error.json",
+        ] {
+            let service = dir.join(name);
+            ensure!(
+                normalized != service && !(is_directory && service.starts_with(&normalized)),
+                "Артефакт ревью {} включает изменяемый служебный путь {} текущего run; сохраните отдельную неизменяемую копию и передайте её через --artifact",
+                path.display(),
+                service.display()
+            );
+        }
+    }
+    Ok(())
+}
 pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -> Result<Value> {
     let mut files = json!({});
     let dir = c.run_file(s(r, "id"))?.parent().unwrap().to_path_buf();
@@ -583,6 +626,7 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
         t["status"] == "review" && r["status"] == "review",
         "Ревью доступно после finish"
     );
+    validate_artifacts(c, r)?;
     let mut data = load(c, r)?;
     let fresh = snapshot(c, t, r, None)?;
     if let Some(last) = data["attempts"].as_array_mut().unwrap().last_mut() {
@@ -823,6 +867,7 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
                 }
             }
             r["review_artifacts"] = json!(artifacts);
+            validate_artifacts(c, &r)?;
             c.update(&mut r, &mut t)?;
         }
         return request(c, &t, &r, args["user_requested"] == true);
