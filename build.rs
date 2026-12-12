@@ -25,6 +25,7 @@ fn main() {
         None
     };
     if let Some(ref hash) = commit {
+        println!("cargo:rustc-env=CONTROL_WORKFLOW_COMMIT={hash}");
         // Watch both worktree-specific HEAD/index and the shared ref it points to.
         for name in ["HEAD", "index"] {
             if let Some(path) = git(&["rev-parse", "--git-path", name]) {
@@ -53,6 +54,7 @@ fn main() {
         }
         let status = git(&["status", "--porcelain", "--untracked-files=normal"]);
         let clean = status.as_deref() == Some("");
+        println!("cargo:rustc-env=CONTROL_WORKFLOW_DIRTY={}", !clean);
         if let Some(tag) = std::env::var("CONTROL_WORKFLOW_RELEASE_TAG")
             .ok()
             .filter(|s| !s.is_empty())
@@ -69,12 +71,16 @@ fn main() {
                         == Some(hash),
                 "release tag must match Cargo version and clean HEAD"
             );
-            println!("cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version}");
+            println!("cargo:rustc-env=CONTROL_WORKFLOW_SOURCE=release");
+            println!(
+                "cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version} (commit {hash}, release)"
+            );
             return;
         }
+        println!("cargo:rustc-env=CONTROL_WORKFLOW_SOURCE=checkout");
         let suffix = if clean { "" } else { "-dirty" };
         println!(
-            "cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version} (commit {hash}{suffix})"
+            "cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version} (commit {hash}{suffix}, checkout)"
         );
     } else {
         println!("cargo:rerun-if-changed=.git");
@@ -84,6 +90,9 @@ fn main() {
                 .is_empty(),
             "release requires Git metadata"
         );
-        println!("cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version} (commit unknown)");
+        println!("cargo:rustc-env=CONTROL_WORKFLOW_SOURCE=unknown");
+        println!(
+            "cargo:rustc-env=CONTROL_WORKFLOW_BUILD_VERSION={version} (commit unknown, unknown)"
+        );
     }
 }

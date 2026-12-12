@@ -279,8 +279,12 @@ fn native_package_is_independent_and_rejects_foreign_files() {
         env["program_root"],
         json!(real.canonicalize().unwrap().join("standalone"))
     );
-    assert!(!prefix.join("scripts").exists());
+    assert_eq!(
+        std::fs::read_dir(prefix.join("scripts")).unwrap().count(),
+        1
+    );
     for name in [
+        "scripts/agent-retro.py",
         "README.md",
         "AGENTS.md",
         "docs/install.md",

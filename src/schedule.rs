@@ -116,6 +116,7 @@ pub fn handle(c: &Context, name: &str, a: &Value) -> Result<Value> {
             let namespace = c.new_namespace()?;
             let project = c.read(&c.path("projects", s(&template, "project"))?)?;
             let mut snapshot = json!({});
+            core::copy_task_context(&template, &mut snapshot);
             for k in [
                 "project",
                 "title",

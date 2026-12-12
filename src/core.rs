@@ -64,6 +64,17 @@ pub fn extend(v: &mut Value, extra: Value) {
         .unwrap()
         .extend(extra.as_object().unwrap().clone());
 }
+pub(crate) fn copy_task_context(from: &Value, to: &mut Value) {
+    for key in ["request", "assumptions", "expected_result"] {
+        if let Some(text) = from[key].as_str() {
+            if text.trim().is_empty() {
+                to.as_object_mut().unwrap().remove(key);
+            } else {
+                to[key] = json!(text);
+            }
+        }
+    }
+}
 fn task_response(t: Value, compact: bool) -> Value {
     if !compact {
         return t;
@@ -105,6 +116,21 @@ pub(crate) fn result_summary(c: &Context, r: &Value) -> Result<Value> {
     let result = dir.join("result.md");
     if result.is_file() {
         summary["development_result"] = json!(result);
+        // A worker's statement at submission time, never authoritative review or Git state.
+        if let Ok(contents) = fs::read_to_string(&result)
+            && let Some((heading, body)) = contents.trim_start().split_once('\n')
+            && heading.trim_end() == "## Состояние результата"
+        {
+            let section = body
+                .lines()
+                .take_while(|line| !line.starts_with("# ") && !line.starts_with("## "))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut chars = section.trim().chars();
+            summary["reported_at_submission"] =
+                json!(chars.by_ref().take(4000).collect::<String>());
+            summary["reported_at_submission_truncated"] = json!(chars.next().is_some());
+        }
     }
     let report = dir.join("report.md");
     if report.is_file() {
@@ -372,7 +398,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
     let id = s(a, "id");
     match name {
         "environment" => Ok(
-            json!({"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"model_policy":c.settings["model_policy_origin"],"model_policy_enabled":c.settings["model_policy_enabled"],"model_profiles":c.settings["resolved_model_policy"],"adapter":c.settings["adapter"],"git_mode":c.settings["git_mode"],"documents":(["worker.md","planning.md","git-policy.md","recovery.md"].into_iter().map(|n|(n,c.program.join("docs").join(n))).collect::<std::collections::BTreeMap<_,_>>())}),
+            json!({"build":crate::shipping::build_info(),"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"model_policy":c.settings["model_policy_origin"],"model_policy_enabled":c.settings["model_policy_enabled"],"model_profiles":c.settings["resolved_model_policy"],"adapter":c.settings["adapter"],"git_mode":c.settings["git_mode"],"documents":(["worker.md","planning.md","git-policy.md","recovery.md"].into_iter().map(|n|(n,c.program.join("docs").join(n))).collect::<std::collections::BTreeMap<_,_>>())}),
         ),
         "project-create" => {
             ensure!(id != "shared", "ID shared зарезервирован для общей памяти");
@@ -440,6 +466,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 c.task(&dep)?;
             }
             let mut t = json!({"id":id,"project":a["project"],"title":a["title"],"goal":a["goal"],"acceptance":a["acceptance"],"status":"backlog","code":a["code"],"repositories":a["repo"],"depends":a["depends"],"reviewer":"user","git_mode":a["git_mode"].as_str().unwrap_or(s(&c.settings,"git_mode")),"agent_review_policy":a["agent_review_policy"],"active_run":null,"runs":[],"created_at":now(),"updated_at":now(),"task_kind":a["task_kind"],"complexity":a["complexity"],"profile":a["profile"],"profile_source":"task"});
+            copy_task_context(a, &mut t);
             if a["profile"] == "auto" {
                 t["profile"] = Value::Null;
                 t["profile_source"] = json!("rule");
@@ -456,6 +483,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 !["running", "blocked"].contains(&s(&t, "status")),
                 "Для текущего запуска используйте progress/block/answer/interrupt"
             );
+            copy_task_context(a, &mut t);
             for k in [
                 "title",
                 "goal",
@@ -924,9 +952,31 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 Some(run),
                 Some(&result_file),
             )?;
+            if !a["artifact"].is_null() {
+                r["review_artifacts"] = json!(
+                    strings(&a["artifact"])
+                        .iter()
+                        .map(crate::config::absolute)
+                        .collect::<Result<Vec<_>>>()?
+                );
+            }
             if let Some(file) = a["decisions"].as_str() {
                 let text = fs::read_to_string(file)?;
                 if !text.trim().is_empty() {
+                    if t["agent_review_policy"] != "off" {
+                        let mut artifacts = strings(&r["review_artifacts"]);
+                        let path = crate::config::absolute(file)?
+                            .to_string_lossy()
+                            .into_owned();
+                        ensure!(
+                            fs::symlink_metadata(&path)?.is_file(),
+                            "Для --decisions нужен обычный файл"
+                        );
+                        if !artifacts.contains(&path) {
+                            artifacts.push(path);
+                        }
+                        r["review_artifacts"] = json!(artifacts);
+                    }
                     memory_write(
                         c,
                         s(&t, "project"),
@@ -948,14 +998,6 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             t["status"] = json!("review");
             confirm_worker_start(&mut r);
             r["result_revision"] = json!(r["result_revision"].as_u64().unwrap_or(0) + 1);
-            if !a["artifact"].is_null() {
-                r["review_artifacts"] = json!(
-                    strings(&a["artifact"])
-                        .iter()
-                        .map(crate::config::absolute)
-                        .collect::<Result<Vec<_>>>()?
-                );
-            }
             review::validate_artifacts(c, &r)?;
             c.update(&mut r, &mut t)?;
             let mut agent_review = Value::Null;
@@ -1004,6 +1046,7 @@ pub fn accept(c: &Context, t: &mut Value, r: &mut Value, by: &str, note: &str) -
         "Принимает назначенный reviewer: {}",
         s(t, "reviewer")
     );
+    review::guard_acceptance(c, t, r)?;
     t["status"] = json!("done");
     r["status"] = json!("done");
     t["accepted"] = json!({"by":by,"note":note,"at":now()});
@@ -1061,6 +1104,20 @@ pub fn memory_write(
     c.save(&dir.join(format!("{id}.json")),&json!({"id":id,"project":project,"title":title,"kind":kind,"run":run,"created_at":now(),"file":file.strip_prefix(&c.root)?}))?;
     Ok(file.to_string_lossy().into())
 }
+pub(crate) fn has_uri_scheme(path: &str) -> bool {
+    // A colon denotes a URI scheme only after an initial ASCII scheme name.
+    // Colons later in a relative path (attachments/result:2026.txt) are filenames.
+    path.split_once(':').is_some_and(|(scheme, _)| {
+        scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    })
+}
+
 /// Relocate Markdown links, preserving code fences, inline code and URL suffixes.
 pub fn relocate(text: &str, source: &Path, destination: &Path) -> Result<String> {
     let source = location(source)?;
@@ -1068,27 +1125,12 @@ pub fn relocate(text: &str, source: &Path, destination: &Path) -> Result<String>
     if source.parent() == destination.parent() {
         return Ok(text.into());
     }
-    let links = regex::Regex::new(
-        r#"(\]\()(<[^>\n]+>|[^\s()<>]+)([\s"')])|(?m)(^ {0,3}\[[^\]\n]+\]:\s*)(<[^>\n]+>|\S+)"#,
-    )?;
-    let code = regex::Regex::new(r"`[^`\n]*`")?;
-    let target = |v: &str| -> String {
+    map_markdown_links(text, |v| {
         let angled = v.starts_with('<') && v.ends_with('>');
         let raw = if angled { &v[1..v.len() - 1] } else { v };
         let cut = raw.find(['?', '#']).unwrap_or(raw.len());
         let path = &raw[..cut];
-        // A colon denotes a URI scheme only after an initial ASCII scheme name.
-        // Colons later in a relative path (attachments/result:2026.txt) are filenames.
-        let has_scheme = path.split_once(':').is_some_and(|(scheme, _)| {
-            scheme
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-                && scheme
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
-        });
-        if path.is_empty() || path.starts_with('/') || has_scheme {
+        if path.is_empty() || path.starts_with('/') || has_uri_scheme(path) {
             return v.into();
         }
         let decoded = percent_encoding::percent_decode_str(path).decode_utf8_lossy();
@@ -1113,17 +1155,53 @@ pub fn relocate(text: &str, source: &Path, destination: &Path) -> Result<String>
         } else {
             result
         }
-    };
-    let replace = |chunk: &str| {
-        links
-            .replace_all(chunk, |caps: &regex::Captures| {
-                if let Some(prefix) = caps.get(1) {
-                    format!("{}{}{}", prefix.as_str(), target(&caps[2]), &caps[3])
-                } else {
-                    format!("{}{}", &caps[4], target(&caps[5]))
-                }
-            })
-            .into_owned()
+    })
+}
+
+pub(crate) fn map_markdown_links(
+    text: &str,
+    mut target: impl FnMut(&str) -> String,
+) -> Result<String> {
+    let starts = regex::Regex::new(r"(\]\([ \t]*|^ {0,3}\[[^\]\n]+\]:[ \t]*)")?;
+    let code = regex::Regex::new(r"\x60[^\x60\n]*\x60")?;
+    let mut replace = |chunk: &str| {
+        let mut out = String::new();
+        let mut pos = 0;
+        for start in starts.find_iter(chunk) {
+            if start.start() < pos {
+                continue;
+            }
+            let rest = &chunk[start.end()..];
+            let end = if rest.starts_with('<') {
+                rest.find('>').map(|n| n + 1)
+            } else {
+                // Markdown permits balanced parentheses inside a destination.
+                let mut depth = 0;
+                let mut escaped = false;
+                let boundary = rest.find(|ch: char| {
+                    if escaped {
+                        escaped = false;
+                        return false;
+                    }
+                    match ch {
+                        '\\' => escaped = true,
+                        '(' => depth += 1,
+                        ')' if depth > 0 => depth -= 1,
+                        ')' => return true,
+                        _ => return ch.is_whitespace(),
+                    }
+                    false
+                });
+                boundary.or(Some(rest.len()))
+            };
+            if let Some(len) = end.filter(|len| *len > 0) {
+                out.push_str(&chunk[pos..start.end()]);
+                out.push_str(&target(&rest[..len]));
+                pos = start.end() + len;
+            }
+        }
+        out.push_str(&chunk[pos..]);
+        out
     };
     let mut out = String::new();
     let mut fence: Option<&str> = None;

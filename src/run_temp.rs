@@ -1,255 +1,410 @@
-//! Linux-only storage for disposable run data. Artifacts and Git worktrees live
-//! outside this directory, and the lease survives removal of the payload.
-use crate::config::Context;
-use anyhow::Result;
-use serde_json::Value;
-
-#[cfg(not(target_os = "linux"))]
-pub fn cleanup_task(_: &Context, _: &Value) -> Result<Value> {
-    Ok(serde_json::json!({"status":"unsupported"}))
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn sweep(_: &Context) -> Result<Value> {
-    anyhow::bail!("temp-sweep доступен на Linux")
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn stop_task(_: &Context, _: &Value) -> Result<()> {
-    Ok(())
-}
-
-#[cfg(target_os = "linux")]
-pub use linux::{cleanup_task, execute, stop_task, sweep};
+//! Disposable run data for workers and reviewers. Artifacts and Git worktrees
+//! live outside this directory, and the lease survives removal of the payload.
+use crate::{args::s, config::Context, external, store};
+use anyhow::{Context as _, Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions},
+    io,
+    os::{
+        fd::AsRawFd,
+        unix::{
+            fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::{CommandExt, ExitStatusExt},
+        },
+    },
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, SystemTime},
+};
 
 #[cfg(target_os = "linux")]
 mod inspector;
 #[cfg(target_os = "linux")]
 pub use inspector::inspect_entry;
+#[cfg(target_os = "linux")]
+pub use linux::{stop_task, sweep};
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use macos::stop_task;
+#[cfg(target_os = "macos")]
+pub fn sweep(_: &Context) -> Result<Value> {
+    anyhow::bail!("temp-sweep доступен на Linux")
+}
+
+const OWNER_ENV: &str = "CONTROL_WORKFLOW_TEMP_OWNER";
+const CACHE_DIRS: [&str; 5] = ["cargo", "uv", "xdg", "ruff", "python"];
+
+fn uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn identity(meta: &Metadata) -> Value {
+    json!([meta.dev(), meta.ino()])
+}
+
+fn private_dir(path: &Path) -> Result<Option<Metadata>> {
+    let Some(meta) = missing(fs::symlink_metadata(path))? else {
+        return Ok(None);
+    };
+    ensure!(
+        meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o777 == 0o700,
+        "Ожидался личный каталог Workflow: {}",
+        path.display()
+    );
+    Ok(Some(meta))
+}
+
+fn mkdir(path: &Path) -> Result<()> {
+    if private_dir(path)?.is_none() {
+        DirBuilder::new().mode(0o700).create(path)?;
+    }
+    Ok(())
+}
+
+struct RunTemp {
+    path: PathBuf,
+    quarantined: PathBuf,
+    record: PathBuf,
+    lease: PathBuf,
+}
+
+impl RunTemp {
+    fn new(c: &Context, run: &str) -> Result<Self> {
+        let base = c.root.join("workflow-temp");
+        let state = c.run_file(run)?;
+        Ok(Self {
+            path: base.join(run),
+            quarantined: base.join(format!(".{run}.deleting")),
+            record: state.with_file_name("workflow-temp.json"),
+            lease: state.with_file_name("workflow-temp.lock"),
+        })
+    }
+
+    fn for_saved_run(c: &Context, run: &Value) -> Result<Self> {
+        let id = s(run, "id");
+        let canonical = c.read(&c.run_file(id)?)?;
+        ensure!(
+            canonical["id"] == id && canonical["task"] == run["task"],
+            "ID или задача не совпадают с записью запуска {id}"
+        );
+        Self::new(c, id)
+    }
+
+    fn existing(&self) -> Result<Option<(PathBuf, Value)>> {
+        if private_dir(self.path.parent().unwrap())?.is_none() {
+            return Ok(None);
+        }
+        let active = private_dir(&self.path)?;
+        let quarantined = private_dir(&self.quarantined)?;
+        ensure!(
+            active.is_none() || quarantined.is_none(),
+            "Два временных каталога одного запуска"
+        );
+        let Some((path, meta)) = active
+            .map(|meta| (&self.path, meta))
+            .or_else(|| quarantined.map(|meta| (&self.quarantined, meta)))
+        else {
+            return Ok(None);
+        };
+        self.check_ledger()?;
+        let meta_record =
+            fs::symlink_metadata(&self.record).context("Нет записи владельца временных данных")?;
+        ensure!(
+            meta_record.is_file()
+                && meta_record.nlink() == 1
+                && meta_record.uid() == uid()
+                && meta_record.mode() & 0o777 == 0o600,
+            "Некорректная запись владельца временных данных"
+        );
+        let record = store::raw(&self.record)?;
+        ensure!(
+            record["directory"] == identity(&meta)
+                && record["path"] == json!(self.path)
+                && record["uid"] == uid()
+                && record["machine"] == external::machine_id()?
+                && record["token"]
+                    .as_str()
+                    .is_some_and(|token| uuid::Uuid::parse_str(token).is_ok()),
+            "Не подтверждён владелец временного каталога {}",
+            path.display()
+        );
+        Ok(Some((path.clone(), record)))
+    }
+
+    fn create(&self, r: &Value) -> Result<Value> {
+        self.check_ledger()?;
+        let base = self.path.parent().unwrap();
+        mkdir(base)?;
+        let lease = self.lock_file(true)?;
+        touch(&lease)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".new-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(base)?;
+        let record = json!({
+            "directory":identity(&fs::metadata(staging.path())?),
+            "path":self.path,
+            "lease":identity(&lease.metadata()?),
+            "uid":uid(),
+            "machine":external::machine_id()?,
+            "pid_namespace":r["worker_identity"]["pid_namespace"],
+            "token":uuid::Uuid::new_v4().simple().to_string(),
+        });
+        #[cfg(target_os = "linux")]
+        ensure!(
+            record["pid_namespace"].is_string(),
+            "В запуске нет подтверждённого PID namespace подготовителя"
+        );
+        store::save_raw(&self.record, &record)?;
+        fs::rename(staging.path(), &self.path)?;
+        Ok(record)
+    }
+
+    fn check_ledger(&self) -> Result<()> {
+        for parent in self.record.ancestors().skip(1).take(3) {
+            let meta = fs::symlink_metadata(parent)?;
+            ensure!(
+                meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o022 == 0,
+                "Небезопасный каталог записей запуска: {}",
+                parent.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn lock_file(&self, create: bool) -> Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(create)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&self.lease)?;
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.nlink() == 1
+                && meta.uid() == uid()
+                && meta.mode() & 0o777 == 0o600,
+            "Некорректный файл блокировки временных данных"
+        );
+        Ok(file)
+    }
+
+    fn lease(&self, record: &Value) -> Result<File> {
+        let file = self.lock_file(false)?;
+        ensure!(
+            record["lease"] == identity(&file.metadata()?),
+            "Файл блокировки временных данных заменён"
+        );
+        Ok(file)
+    }
+}
+
+fn touch(file: &File) -> io::Result<()> {
+    file.set_times(FileTimes::new().set_modified(SystemTime::now()))
+}
+
+fn lock(file: &File, mode: libc::c_int) -> io::Result<bool> {
+    if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let e = io::Error::last_os_error();
+    if e.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(e)
+    }
+}
+
+pub fn cleanup_task(c: &Context, task: &Value) -> Result<Value> {
+    let mut items = Vec::new();
+    for run in c.runs()?.into_iter().filter(|r| r["task"] == task["id"]) {
+        let id = s(&run, "id");
+        let outcome = RunTemp::for_saved_run(c, &run).and_then(|temp| {
+            #[cfg(target_os = "linux")]
+            {
+                linux::remove(c, &temp, true, SystemTime::now())
+            }
+            #[cfg(target_os = "macos")]
+            macos::remove(&temp)
+        });
+        items.push(item(id, outcome));
+    }
+    Ok(summary(items))
+}
+
+fn item(run: &str, outcome: Result<&str>) -> Value {
+    match outcome {
+        Ok(status) => json!({"run":run,"status":status}),
+        Err(e) => json!({"run":run,"status":"failed","error":format!("{e:#}")}),
+    }
+}
+
+fn summary(items: Vec<Value>) -> Value {
+    let status = if items.iter().any(|item| item["status"] == "failed") {
+        "failed"
+    } else {
+        "completed"
+    };
+    json!({"status":status,"items":items,"at":store::now()})
+}
+
+struct Activity {
+    _marker: tempfile::NamedTempFile,
+    lease: File,
+}
+impl Drop for Activity {
+    fn drop(&mut self) {
+        if let Err(error) = touch(&self.lease) {
+            eprintln!("Время последнего использования временных данных: {error}");
+        }
+    }
+}
+
+pub fn execute(c: &Context, id: &str, slot: &str, argv: &[String]) -> Result<i32> {
+    ensure!(!argv.is_empty(), "Укажите команду после --");
+    let slot = store::ident(slot)?;
+    let (temp, record, activity, cache, scratch, _supervisor) = {
+        let _guard = c.lock()?;
+        let run = c.read(&c.run_file(id)?)?;
+        let task = c.task(s(&run, "task"))?;
+        ensure!(
+            run["id"] == id
+                && task["active_run"] == id
+                && !["done", "cancelled"].contains(&s(&run, "status"))
+                && !["done", "cancelled"].contains(&s(&task, "status")),
+            "Временные данные доступны текущему незавершённому запуску"
+        );
+        let temp = RunTemp::new(c, id)?;
+        let record = match temp.existing()? {
+            Some((path, record)) => {
+                ensure!(
+                    path == temp.path,
+                    "Выполняется удаление временного каталога"
+                );
+                record
+            }
+            None => temp.create(&run)?,
+        };
+        #[cfg(target_os = "linux")]
+        linux::check_mounts(&temp.path)?;
+        let lease = temp.lease(&record)?;
+        let cache = temp.path.join("cache").join(slot);
+        let scratch = temp.path.join("scratch").join(slot);
+        mkdir(cache.parent().unwrap())?;
+        #[cfg(target_os = "linux")]
+        if lock(&lease, libc::LOCK_EX)?
+            && let Err(error) = linux::reuse_cache(c, &run, &cache, slot)
+        {
+            eprintln!("Кэш прежнего запуска сохранён: {error:#}");
+        }
+        ensure!(
+            lock(&lease, libc::LOCK_SH)?,
+            "Временный каталог занят очисткой"
+        );
+        touch(&lease)?;
+        for path in [scratch.parent().unwrap(), &cache, &scratch] {
+            mkdir(path)?;
+        }
+        for name in CACHE_DIRS {
+            mkdir(&cache.join(name))?;
+        }
+        let markers = temp.path.join(".active");
+        mkdir(&markers)?;
+        let activity = Activity {
+            _marker: tempfile::NamedTempFile::new_in(markers)?,
+            lease,
+        };
+        #[cfg(target_os = "macos")]
+        let supervisor = ();
+        #[cfg(target_os = "linux")]
+        let supervisor = {
+            let name = std::ffi::CString::new(format!("wf-{}", s(&record, "token")))?;
+            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error().into());
+            }
+            use std::os::fd::{FromRawFd, OwnedFd};
+            unsafe { OwnedFd::from_raw_fd(fd) }
+        };
+        (temp, record, activity, cache, scratch, supervisor)
+    };
+    // Detaching and changing environment do not escape the supervisor's
+    // process tree. It stays alive until adopted descendants have exited.
+    #[cfg(target_os = "linux")]
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .env(OWNER_ENV, s(&record, "token"))
+        .env("CONTROL_WORKFLOW_TEMP", &temp.path)
+        .env("TMPDIR", &scratch)
+        .env("TMP", &scratch)
+        .env("TEMP", &scratch)
+        .env("CARGO_TARGET_DIR", cache.join("cargo"))
+        .env("UV_CACHE_DIR", cache.join("uv"))
+        .env("XDG_CACHE_HOME", cache.join("xdg"))
+        .env("RUFF_CACHE_DIR", cache.join("ruff"))
+        .env("PYTHONPYCACHEPREFIX", cache.join("python"));
+    let lease_fd = activity.lease.as_raw_fd();
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(lease_fd, libc::F_SETFD, 0) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let status = cmd.status()?;
+    #[cfg(target_os = "linux")]
+    loop {
+        if unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } >= 0 {
+            continue;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            break;
+        }
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+    Ok(status
+        .code()
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+}
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::{args::s, external, store};
-    use anyhow::{Context as _, anyhow, bail, ensure};
-    use serde_json::json;
+    use anyhow::{anyhow, bail};
     use std::{
         collections::HashSet,
         ffi::{CString, OsStr},
-        fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions},
-        io,
         os::{
-            fd::{AsRawFd, FromRawFd, OwnedFd},
-            unix::{
-                ffi::OsStrExt,
-                fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-                net::UnixDatagram,
-                process::{CommandExt, ExitStatusExt},
-            },
+            fd::{FromRawFd, OwnedFd},
+            unix::{ffi::OsStrExt, fs::FileTypeExt, net::UnixDatagram},
         },
-        path::{Path, PathBuf},
-        process::Command,
-        time::{Duration, SystemTime},
     };
 
     const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
-    const OWNER_ENV: &str = "CONTROL_WORKFLOW_TEMP_OWNER";
-    const CACHE_DIRS: [&str; 5] = ["cargo", "uv", "xdg", "ruff", "python"];
-
-    fn uid() -> u32 {
-        unsafe { libc::geteuid() }
-    }
-
-    fn missing<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => Ok(None),
-            Err(e) => Err(e),
-        }
-    }
 
     fn visible<T>(result: io::Result<T>) -> io::Result<Option<T>> {
         match missing(result) {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => Ok(None),
             result => result,
-        }
-    }
-
-    fn identity(meta: &Metadata) -> Value {
-        json!([meta.dev(), meta.ino()])
-    }
-
-    fn private_dir(path: &Path) -> Result<Option<Metadata>> {
-        let Some(meta) = missing(fs::symlink_metadata(path))? else {
-            return Ok(None);
-        };
-        ensure!(
-            meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o777 == 0o700,
-            "Ожидался личный каталог Workflow: {}",
-            path.display()
-        );
-        Ok(Some(meta))
-    }
-
-    fn mkdir(path: &Path) -> Result<()> {
-        if private_dir(path)?.is_none() {
-            DirBuilder::new().mode(0o700).create(path)?;
-        }
-        Ok(())
-    }
-
-    struct RunTemp {
-        path: PathBuf,
-        quarantined: PathBuf,
-        record: PathBuf,
-        lease: PathBuf,
-    }
-
-    impl RunTemp {
-        fn new(c: &Context, run: &str) -> Result<Self> {
-            let base = c.root.join("workflow-temp");
-            let state = c.run_file(run)?;
-            Ok(Self {
-                path: base.join(run),
-                quarantined: base.join(format!(".{run}.deleting")),
-                record: state.with_file_name("workflow-temp.json"),
-                lease: state.with_file_name("workflow-temp.lock"),
-            })
-        }
-
-        fn for_saved_run(c: &Context, run: &Value) -> Result<Self> {
-            let id = s(run, "id");
-            let canonical = c.read(&c.run_file(id)?)?;
-            ensure!(
-                canonical["id"] == id && canonical["task"] == run["task"],
-                "ID или задача не совпадают с записью запуска {id}"
-            );
-            Self::new(c, id)
-        }
-
-        fn existing(&self) -> Result<Option<(PathBuf, Value)>> {
-            if private_dir(self.path.parent().unwrap())?.is_none() {
-                return Ok(None);
-            }
-            let active = private_dir(&self.path)?;
-            let quarantined = private_dir(&self.quarantined)?;
-            ensure!(
-                active.is_none() || quarantined.is_none(),
-                "Два временных каталога одного запуска"
-            );
-            let Some((path, meta)) = active
-                .map(|meta| (&self.path, meta))
-                .or_else(|| quarantined.map(|meta| (&self.quarantined, meta)))
-            else {
-                return Ok(None);
-            };
-            self.check_ledger()?;
-            let meta_record = fs::symlink_metadata(&self.record)
-                .context("Нет записи владельца временных данных")?;
-            ensure!(
-                meta_record.is_file()
-                    && meta_record.nlink() == 1
-                    && meta_record.uid() == uid()
-                    && meta_record.mode() & 0o777 == 0o600,
-                "Некорректная запись владельца временных данных"
-            );
-            let record = store::raw(&self.record)?;
-            ensure!(
-                record["directory"] == identity(&meta)
-                    && record["path"] == json!(self.path)
-                    && record["uid"] == uid()
-                    && record["machine"] == external::machine_id()?
-                    && record["token"]
-                        .as_str()
-                        .is_some_and(|token| uuid::Uuid::parse_str(token).is_ok()),
-                "Не подтверждён владелец временного каталога {}",
-                path.display()
-            );
-            Ok(Some((path.clone(), record)))
-        }
-
-        fn create(&self, r: &Value) -> Result<Value> {
-            self.check_ledger()?;
-            let base = self.path.parent().unwrap();
-            mkdir(base)?;
-            let lease = self.lock_file(true)?;
-            touch(&lease)?;
-            let staging = tempfile::Builder::new()
-                .prefix(".new-")
-                .permissions(fs::Permissions::from_mode(0o700))
-                .tempdir_in(base)?;
-            let record = json!({
-                "directory":identity(&fs::metadata(staging.path())?),
-                "path":self.path,
-                "lease":identity(&lease.metadata()?),
-                "uid":uid(),
-                "machine":external::machine_id()?,
-                "pid_namespace":r["worker_identity"]["pid_namespace"],
-                "token":uuid::Uuid::new_v4().simple().to_string(),
-            });
-            ensure!(
-                record["pid_namespace"].is_string(),
-                "В запуске нет подтверждённого PID namespace подготовителя"
-            );
-            store::save_raw(&self.record, &record)?;
-            fs::rename(staging.path(), &self.path)?;
-            Ok(record)
-        }
-
-        fn check_ledger(&self) -> Result<()> {
-            for parent in self.record.ancestors().skip(1).take(3) {
-                let meta = fs::symlink_metadata(parent)?;
-                ensure!(
-                    meta.is_dir() && meta.uid() == uid() && meta.mode() & 0o022 == 0,
-                    "Небезопасный каталог записей запуска: {}",
-                    parent.display()
-                );
-            }
-            Ok(())
-        }
-
-        fn lock_file(&self, create: bool) -> Result<File> {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(create)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.lease)?;
-            let meta = file.metadata()?;
-            ensure!(
-                meta.is_file()
-                    && meta.nlink() == 1
-                    && meta.uid() == uid()
-                    && meta.mode() & 0o777 == 0o600,
-                "Некорректный файл блокировки временных данных"
-            );
-            Ok(file)
-        }
-
-        fn lease(&self, record: &Value) -> Result<File> {
-            let file = self.lock_file(false)?;
-            ensure!(
-                record["lease"] == identity(&file.metadata()?),
-                "Файл блокировки временных данных заменён"
-            );
-            Ok(file)
-        }
-    }
-
-    fn touch(file: &File) -> io::Result<()> {
-        file.set_times(FileTimes::new().set_modified(SystemTime::now()))
-    }
-
-    fn lock(file: &File, mode: libc::c_int) -> io::Result<bool> {
-        if unsafe { libc::flock(file.as_raw_fd(), mode | libc::LOCK_NB) } == 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::WouldBlock {
-            Ok(false)
-        } else {
-            Err(e)
         }
     }
 
@@ -299,7 +454,7 @@ mod linux {
         PathBuf::from(OsStr::from_bytes(&decoded))
     }
 
-    fn check_mounts(path: &Path) -> Result<()> {
+    pub(super) fn check_mounts(path: &Path) -> Result<()> {
         for line in fs::read("/proc/self/mountinfo")?.split(|&b| b == b'\n') {
             if let Some(mount) = line.split(|&b| b == b' ').nth(4) {
                 let mount = unescape_path(mount);
@@ -911,7 +1066,7 @@ mod linux {
         )
     }
 
-    fn remove(
+    pub(super) fn remove(
         c: &Context,
         temp: &RunTemp,
         terminal: bool,
@@ -1006,17 +1161,6 @@ mod linux {
         Ok("removed")
     }
 
-    pub fn cleanup_task(c: &Context, task: &Value) -> Result<Value> {
-        let mut items = Vec::new();
-        for run in c.runs()?.into_iter().filter(|r| r["task"] == task["id"]) {
-            let id = s(&run, "id");
-            let outcome = RunTemp::for_saved_run(c, &run)
-                .and_then(|temp| remove(c, &temp, true, SystemTime::now()));
-            items.push(item(id, outcome));
-        }
-        Ok(summary(items))
-    }
-
     pub fn stop_task(c: &Context, task: &Value) -> Result<()> {
         for run in c.runs()?.into_iter().filter(|r| r["task"] == task["id"]) {
             let id = s(&run, "id");
@@ -1043,22 +1187,6 @@ mod linux {
         Ok(summary(items))
     }
 
-    fn item(run: &str, outcome: Result<&str>) -> Value {
-        match outcome {
-            Ok(status) => json!({"run":run,"status":status}),
-            Err(e) => json!({"run":run,"status":"failed","error":format!("{e:#}")}),
-        }
-    }
-
-    fn summary(items: Vec<Value>) -> Value {
-        let status = if items.iter().any(|item| item["status"] == "failed") {
-            "failed"
-        } else {
-            "completed"
-        };
-        json!({"status":status,"items":items,"at":store::now()})
-    }
-
     fn cache_has_contents(cache: &Path) -> Result<bool> {
         for entry in fs::read_dir(cache)? {
             let entry = entry?;
@@ -1072,7 +1200,7 @@ mod linux {
         Ok(false)
     }
 
-    fn reuse_cache(c: &Context, run: &Value, cache: &Path, slot: &str) -> Result<()> {
+    pub(super) fn reuse_cache(c: &Context, run: &Value, cache: &Path, slot: &str) -> Result<()> {
         let destination = private_dir(cache)?.is_some();
         if destination && cache_has_contents(cache)? {
             return Ok(());
@@ -1150,122 +1278,6 @@ mod linux {
             fs::rename(old_slot, cache)?;
         }
         Ok(())
-    }
-
-    struct Activity {
-        _marker: tempfile::NamedTempFile,
-        lease: File,
-    }
-    impl Drop for Activity {
-        fn drop(&mut self) {
-            if let Err(error) = touch(&self.lease) {
-                eprintln!("Время последнего использования временных данных: {error}");
-            }
-        }
-    }
-
-    pub fn execute(c: &Context, id: &str, slot: &str, argv: &[String]) -> Result<i32> {
-        ensure!(!argv.is_empty(), "Укажите команду после --");
-        let slot = store::ident(slot)?;
-        let (temp, record, activity, cache, scratch, _supervisor) = {
-            let _guard = c.lock()?;
-            let run = c.read(&c.run_file(id)?)?;
-            let task = c.task(s(&run, "task"))?;
-            ensure!(
-                run["id"] == id
-                    && task["active_run"] == id
-                    && !["done", "cancelled"].contains(&s(&run, "status"))
-                    && !["done", "cancelled"].contains(&s(&task, "status")),
-                "Временные данные доступны текущему незавершённому запуску"
-            );
-            let temp = RunTemp::new(c, id)?;
-            let record = match temp.existing()? {
-                Some((path, record)) => {
-                    ensure!(
-                        path == temp.path,
-                        "Выполняется удаление временного каталога; повторите temp-sweep"
-                    );
-                    record
-                }
-                None => temp.create(&run)?,
-            };
-            check_mounts(&temp.path)?;
-            let lease = temp.lease(&record)?;
-            let cache = temp.path.join("cache").join(slot);
-            let scratch = temp.path.join("scratch").join(slot);
-            mkdir(cache.parent().unwrap())?;
-            if lock(&lease, libc::LOCK_EX)?
-                && let Err(error) = reuse_cache(c, &run, &cache, slot)
-            {
-                eprintln!("Кэш прежнего запуска сохранён: {error:#}");
-            }
-            ensure!(
-                lock(&lease, libc::LOCK_SH)?,
-                "Временный каталог занят очисткой"
-            );
-            touch(&lease)?;
-            for path in [scratch.parent().unwrap(), &cache, &scratch] {
-                mkdir(path)?;
-            }
-            for name in CACHE_DIRS {
-                mkdir(&cache.join(name))?;
-            }
-            let markers = temp.path.join(".active");
-            mkdir(&markers)?;
-            let activity = Activity {
-                _marker: tempfile::NamedTempFile::new_in(markers)?,
-                lease,
-            };
-            let name = CString::new(format!("wf-{}", s(&record, "token")))?;
-            let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error().into());
-            }
-            let supervisor = unsafe { OwnedFd::from_raw_fd(fd) };
-            (temp, record, activity, cache, scratch, supervisor)
-        };
-        // Detaching and changing environment do not escape the supervisor's
-        // process tree. It stays alive until adopted descendants have exited.
-        if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
-            return Err(io::Error::last_os_error().into());
-        }
-        let mut cmd = Command::new(&argv[0]);
-        cmd.args(&argv[1..])
-            .env(OWNER_ENV, s(&record, "token"))
-            .env("CONTROL_WORKFLOW_TEMP", &temp.path)
-            .env("TMPDIR", &scratch)
-            .env("TMP", &scratch)
-            .env("TEMP", &scratch)
-            .env("CARGO_TARGET_DIR", cache.join("cargo"))
-            .env("UV_CACHE_DIR", cache.join("uv"))
-            .env("XDG_CACHE_HOME", cache.join("xdg"))
-            .env("RUFF_CACHE_DIR", cache.join("ruff"))
-            .env("PYTHONPYCACHEPREFIX", cache.join("python"));
-        let lease_fd = activity.lease.as_raw_fd();
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::fcntl(lease_fd, libc::F_SETFD, 0) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        let status = cmd.status()?;
-        loop {
-            if unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } >= 0 {
-                continue;
-            }
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(libc::ECHILD) {
-                break;
-            }
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error.into());
-            }
-        }
-        Ok(status
-            .code()
-            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     }
 
     #[cfg(test)]

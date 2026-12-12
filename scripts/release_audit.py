@@ -33,6 +33,9 @@ NATIVE_FILES = {'build.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
 PUBLIC_DOCS = {'docs/guide/' + name for name in (
     'installation.md', 'first-task.md', 'workflow.md', 'settings.md', 'reference.md',
     'assets/roles.svg', 'assets/lifecycle.svg', 'assets/storage.svg', 'assets/style.css')}
+ALLOWLIST |= {'scripts/agent-retro.py', 'tests/test_retro.py', 'src/review/changes.rs',
+              'src/review/preflight.rs', 'tests/test_review_inputs.py'}
+ALLOWLIST |= {'tests/test_task_handoff.py', 'src/run_temp/macos.rs', 'tests/test_temp_slots.py'}
 ALLOWLIST |= PUBLIC_DOCS
 ALLOWLIST |= NATIVE_FILES
 ALLOWLIST |= {'mkdocs.yml', 'requirements-docs.txt', 'scripts/prepare_docs.py',

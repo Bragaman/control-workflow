@@ -508,6 +508,37 @@ pub fn start(
     Ok(json!({"run":r["id"],"status":"launching","state":c.run_file(s(&r, "id"))?}))
 }
 
+fn inherit_plan(c: &Context, r: &mut Value, previous: Option<&Value>, dir: &Path) -> Result<()> {
+    let mut source = c.root.join("tasks").join(s(r, "task")).join("plan.md");
+    let mut expected = None;
+    if let Some(old) = previous {
+        let latest = c.run_file(s(old, "id"))?.with_file_name("plan.md");
+        if latest.try_exists()? {
+            source = latest;
+        } else if let Some(hash) = old["initial_plan"]["sha256"].as_str() {
+            source = latest.with_file_name("plan.initial.md");
+            expected = Some(hash);
+        }
+    }
+    if expected.is_none() && !source.try_exists()? {
+        return Ok(());
+    }
+    ensure!(source.is_file(), "Нет файла плана {}", source.display());
+    // Both files come from the same read even if the source changes during launch.
+    let contents = fs::read(&source)?;
+    let hash = crate::review::digest(&contents);
+    ensure!(
+        expected.is_none_or(|value| value == hash),
+        "Повреждён исходный план {}. Сверьте checkpoint и восстановите plan.md",
+        source.display()
+    );
+    let snapshot = dir.join("plan.initial.md");
+    store::atomic(&snapshot, &contents)?;
+    store::atomic(&dir.join("plan.md"), &contents)?;
+    r["initial_plan"] = json!({"source":source,"path":snapshot,"sha256":hash});
+    Ok(())
+}
+
 fn start_task(
     c: &Context,
     mut t: Value,
@@ -738,16 +769,8 @@ fn start_task(
         r["worktrees"] = prev["worktrees"].clone();
     }
     let dir = c.run_file(&id)?.parent().unwrap().to_path_buf();
+    inherit_plan(c, &mut r, previous.as_ref(), &dir)?;
     fs::create_dir_all(&dir)?;
-    let fallback = c.root.join("tasks").join(s(&t, "id")).join("plan.md");
-    let plan = previous
-        .as_ref()
-        .map(|p| c.run_file(s(p, "id")).unwrap().with_file_name("plan.md"))
-        .filter(|p| p.exists())
-        .unwrap_or(fallback);
-    if plan.exists() {
-        fs::copy(plan, dir.join("plan.md"))?;
-    }
     if reopen && let Some(prev) = &mut previous {
         prev["status"] = json!("interrupted");
         prev["interruption"] = json!(
@@ -846,6 +869,7 @@ fn summary(c: &Context, t: &Value, r: Option<&Value>, action: &str) -> Result<Va
             "model_selection",
             "error",
             "progress",
+            "initial_plan",
         ] {
             if let Some(value) = r.get(k) {
                 v[k] = value.clone();
@@ -1609,8 +1633,26 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
     } else {
         "нет".into()
     };
+    let mut context = String::new();
+    for (field, label) in [
+        ("request", "Исходный запрос или ссылка"),
+        ("assumptions", "Допущения"),
+        ("expected_result", "Ожидаемый результат"),
+    ] {
+        if let Some(value) = t[field].as_str() {
+            context.push_str(&format!("\n\n{label}\n"));
+            for line in value.lines() {
+                context.push_str(&format!("\n> {line}"));
+            }
+        }
+    }
+    let plan = if r["initial_plan"].is_object() {
+        "Прочитай рабочий план. В чате покажи только изменения. Сохрани исходный снимок plan.initial.md без правок."
+    } else {
+        "При отсутствии плана составь, покажи и сохрани его по worker.md."
+    };
     Ok(format!(
-        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}.\n\nДо работы прочитай контракт исполнителя: {}.\nПлан: {} (если отсутствует, составь по worker.md).\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
+        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}{context}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}.\n\nДо работы прочитай контракт исполнителя: {}.\nПлан: {}. {plan}\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
         s(t, "id"),
         s(t, "title"),
         s(t, "goal"),
@@ -2302,7 +2344,11 @@ fn complete_locked(c: &Context, a: &Value) -> Result<Value> {
         && !r["worktree_cleanup"].is_null()
         && (t["agent_review_policy"] == "auto" || !r["accepted_review"].is_null())
     {
-        crate::review::verify_publication_binding(c, r)?;
+        if t["status"] == "done" {
+            crate::review::verify_publication_binding(c, r)?;
+        } else {
+            crate::review::guard_acceptance(c, &t, r)?;
+        }
     }
     if let Some(r) = &mut r
         && status == "done"

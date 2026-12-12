@@ -140,7 +140,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(r['program_root'], str(install))
             assignment = (state / 'runs' / run / 'assignment.md').read_text()
             self.assertIn(str(install / 'docs/worker.md'), assignment)
-            self.assertFalse((install / 'scripts').exists())
+            self.assertEqual([p.name for p in (install / 'scripts').iterdir()], ['agent-retro.py'])
         finally:
             self.root = original
 

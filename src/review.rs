@@ -1,3 +1,6 @@
+mod changes;
+mod preflight;
+
 use crate::{
     args::{s, strings},
     config::Context,
@@ -208,13 +211,35 @@ pub fn validate_artifacts(c: &Context, r: &Value) -> Result<()> {
     Ok(())
 }
 pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -> Result<Value> {
+    collect_snapshot(c, t, r, destination, None)
+}
+
+fn collect_snapshot(
+    c: &Context,
+    t: &Value,
+    r: &Value,
+    destination: Option<&Path>,
+    bound: Option<&Value>,
+) -> Result<Value> {
     let mut files = json!({});
     let dir = c.run_file(s(r, "id"))?.parent().unwrap().to_path_buf();
     for name in ["assignment.md", "result.md"] {
         capture(&dir.join(name), &mut files, destination)?;
     }
+    if !r["initial_plan"].is_null() {
+        let path = dir.join("plan.initial.md");
+        capture(&path, &mut files, destination)?;
+        let item = &files[path.to_string_lossy().as_ref()];
+        ensure!(
+            item["kind"] == "file" && item["sha256"] == r["initial_plan"]["sha256"],
+            "Нарушена целостность plan.initial.md"
+        );
+    }
     let project = c.read(&c.path("projects", s(t, "project"))?)?;
     for value in strings(&r["review_artifacts"]) {
+        if bound.is_some() && preflight::removed_input(r, Path::new(&value))? {
+            continue;
+        }
         artifact(Path::new(&value), &mut files, destination)?;
     }
     ensure!(
@@ -224,19 +249,35 @@ pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -
     let mut repos = vec![];
     for item in r["worktrees"].as_array().into_iter().flatten() {
         let wt = Path::new(s(item, "path"));
+        for parent in wt.ancestors() {
+            if parent.join("AGENTS.md").is_file() {
+                capture(&parent.join("AGENTS.md"), &mut files, destination)?;
+            }
+        }
+        // Publication changes HEAD, base and diff. Reuse those fields only
+        // for the bound repository. Rescan every surviving tree and artifact.
+        if let Some(verified) = bound {
+            let manifest = &verified["manifest"];
+            let repo = &manifest["repositories"][repos.len()];
+            ensure!(
+                repo["path"] == item["path"] && repo["repository"] == item["repository"],
+                "Состав рабочих деревьев изменился после ревью"
+            );
+            repos.push(repo.clone());
+            if preflight::removed_input(r, wt)? {
+                for (name, entry) in manifest["files"].as_object().unwrap() {
+                    if Path::new(name).starts_with(wt) {
+                        files[name] = entry.clone();
+                    }
+                }
+                continue;
+            }
+        }
         let git = |args: &[&str]| -> Result<String> {
             let mut argv = vec!["git", "-C", s(item, "path")];
             argv.extend_from_slice(args);
             external::command(&argv)
         };
-        let head = git(&["rev-parse", "HEAD"])?.trim().to_string();
-        let base = git(&[
-            "merge-base",
-            &head,
-            item["main_branch"].as_str().unwrap_or("main"),
-        ])?
-        .trim()
-        .to_string();
         let names = git(&[
             "ls-files",
             "-z",
@@ -256,12 +297,17 @@ pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -
                 capture(&file, &mut files, destination)?;
             }
         }
-        for parent in wt.ancestors() {
-            if parent.join("AGENTS.md").is_file() {
-                capture(&parent.join("AGENTS.md"), &mut files, destination)?;
-            }
+        if bound.is_none() {
+            let head = git(&["rev-parse", "HEAD"])?.trim().to_string();
+            let base = git(&[
+                "merge-base",
+                &head,
+                item["main_branch"].as_str().unwrap_or("main"),
+            ])?
+            .trim()
+            .to_string();
+            repos.push(json!({"path":wt,"repository":item["repository"],"head":head,"base":base,"status":git(&["status","--porcelain=v1","--untracked-files=all"])? ,"diff":git(&["diff","--binary",&base,"--"])?}));
         }
-        repos.push(json!({"path":wt,"repository":item["repository"],"head":head,"base":base,"status":git(&["status","--porcelain=v1","--untracked-files=all"])? ,"diff":git(&["diff","--binary",&base,"--"])?}));
     }
     for name in [
         "worker.md",
@@ -289,6 +335,7 @@ pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -
     for k in ["id", "title", "goal", "acceptance", "code", "project"] {
         task[k] = t[k].clone();
     }
+    core::copy_task_context(t, &mut task);
     let mut manifest = json!({"submission":r["result_revision"].as_u64().unwrap_or(0),"task":task,"files":files,"repositories":repos,"boundaries":"Git: tracked и untracked без ignored; внешнее состояние проверяется на момент наблюдения. No-code: только result.md и явно переданные --artifact; секреты не включать."});
     manifest["project"] = project;
     let mut frozen = json!({"version":digest(&canonical(&manifest))});
@@ -318,7 +365,7 @@ fn verify(c: &Context, a: &Value) -> Result<Value> {
     }
     Ok(frozen)
 }
-pub fn verify_publication_binding(c: &Context, r: &Value) -> Result<()> {
+pub fn verify_publication_binding(c: &Context, r: &Value) -> Result<Value> {
     let binding = &r["accepted_review"];
     ensure!(
         binding["id"].is_string() && binding["submission"] == r["result_revision"],
@@ -335,7 +382,7 @@ pub fn verify_publication_binding(c: &Context, r: &Value) -> Result<()> {
             && last["status"] == "passed",
         "Связь принятого ревью повреждена"
     );
-    verify(c, last)?;
+    let accepted = verify(c, last)?;
     let saved = binding["publication"]["repositories"]
         .as_array()
         .ok_or_else(|| anyhow!("Нет публикации"))?;
@@ -358,7 +405,7 @@ pub fn verify_publication_binding(c: &Context, r: &Value) -> Result<()> {
             .all(|k| a[k] == b[k])),
         "Связь с публикацией повреждена"
     );
-    Ok(())
+    Ok(accepted)
 }
 
 fn review_file(c: &Context, r: &Value) -> Result<PathBuf> {
@@ -385,19 +432,35 @@ fn load(c: &Context, r: &Value) -> Result<Value> {
 
 // Shared with review-show: archived runs use the accepted publication binding,
 // because their original worktree may have already been removed.
-fn observed_version(c: &Context, t: &Value, r: &Value) -> Result<(Value, bool)> {
+fn observed_snapshot(c: &Context, t: &Value, r: &Value) -> Result<(Value, bool)> {
     let archived = t["status"] == "done" && r["status"] == "done";
     let version = if archived {
         ensure!(
             t["accepted"]["by"].is_string() && t["accepted"]["by"] == t["reviewer"],
             "Нет подтверждённой приёмки"
         );
-        verify_publication_binding(c, r)?;
-        r["accepted_review"]["version"].clone()
+        verify_publication_binding(c, r)?
     } else {
-        snapshot(c, t, r, None)?["version"].clone()
+        let mut current = snapshot(c, t, r, None)?;
+        // An approval can appear outside the frozen set after a verdict.
+        // Keep the historical version intact and explain why it cannot be used.
+        if let Err(error) = preflight::check(c, r, &current) {
+            current["evidence_error"] = json!(error.to_string());
+        }
+        current
     };
     Ok((version, archived))
+}
+
+// Failed/corrupted attempts may still be inspected and explicitly retried.
+// A broken passed snapshot must never become eligible for reuse.
+fn comparison(c: &Context, r: &Value, a: &Value, fresh: &Value) -> Result<Value> {
+    match changes::compare(c, r, a, fresh) {
+        Err(e) if a["status"] != "passed" => Ok(
+            json!({"review":a["id"],"from":a["version"],"to":fresh["version"],"reasons":["technical_failure"],"error":e.to_string()}),
+        ),
+        result => result,
+    }
 }
 
 fn attempt_stale(r: &Value, a: &Value, last: &Value, version: &Value, archived: bool) -> bool {
@@ -475,11 +538,19 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
     if status == "passed" {
         verify(c, a)?;
     }
-    let (stale, freshness_error) = match observed_version(c, t, r) {
-        Ok((version, archived)) => (
-            Some(attempt_stale(r, a, a, &version, archived)),
-            Value::Null,
-        ),
+    let mut delta = Value::Null;
+    let (stale, freshness_error) = match observed_snapshot(c, t, r) {
+        Ok((fresh, archived)) => {
+            delta = comparison(c, r, a, &fresh)?;
+            (
+                Some(
+                    fresh["evidence_error"].is_string()
+                        || (attempt_stale(r, a, a, &fresh["version"], archived)
+                            && delta["transport_only"] != true),
+                ),
+                Value::Null,
+            )
+        }
         Err(e) if status == "passed" => return Err(e),
         Err(e) => (None, crate::core::bounded(&json!(e.to_string()))),
     };
@@ -496,7 +567,7 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
     Ok(
         json!({"status":status,"id":a["id"],"observed_at":a["finished_at"].as_str().or_else(|| a["created_at"].as_str()),"source":file,
             "error": if timed_out { json!("Истёк срок subagent; требуется новый запрос") } else if ["failed", "changes_requested"].contains(&status.as_str()) { crate::core::bounded(if a["conclusion"].is_string() { &a["conclusion"] } else { &a["result"]["conclusion"] }) } else { Value::Null },
-            "findings":shown,"findings_truncated":findings.is_some_and(|v| v.len() > 3),"stale":stale,"freshness_error":freshness_error}),
+            "changes":delta,"retry_reasons":a["retry"]["reasons"],"findings":shown,"findings_truncated":findings.is_some_and(|v| v.len() > 3),"stale":stale,"freshness_error":freshness_error}),
     )
 }
 
@@ -635,6 +706,8 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
     validate_artifacts(c, r)?;
     let mut data = load(c, r)?;
     let fresh = snapshot(c, t, r, None)?;
+    preflight::check(c, r, &fresh)?;
+    let mut retry = Value::Null;
     if let Some(last) = data["attempts"].as_array_mut().unwrap().last_mut() {
         ensure!(
             last["status"] != "failed" || user_requested || last["feedback_user_requested"] == true,
@@ -642,6 +715,21 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
         );
         if last["status"] == "running" {
             return Ok(last.clone());
+        }
+        retry = comparison(c, r, last, &fresh)?;
+        if retry["transport_only"] == true {
+            if last["instruction_audit"].is_null() {
+                last["instruction_audit"] = json!([]);
+            }
+            let audit = last["instruction_audit"]
+                .as_array_mut()
+                .ok_or_else(|| anyhow!("Повреждён аудит инструкций"))?;
+            if !audit.contains(&retry) {
+                audit.push(retry);
+            }
+            let response = last.clone();
+            c.save(&review_file(c, r)?, &data)?;
+            return Ok(response);
         }
         if last["status"] == "pending" {
             if last["version"] == fresh["version"] {
@@ -671,22 +759,19 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
         .join("reviews")
         .join(&id);
     let frozen = snapshot(c, t, r, Some(&dest))?;
+    preflight::check(c, r, &frozen)?;
     ensure!(
         frozen == fresh,
         "Результат изменился при создании снимка; повторите запрос"
     );
     c.save(&dest.join("snapshot.json"), &frozen)?;
     let packet = dest.join("packet.md");
-    let temporary = if cfg!(target_os = "linux") {
-        format!(
-            " На Linux используй команду панели с подкомандой `temp-exec --run {} --slot review -- КОМАНДА АРГУМЕНТЫ`. Создавай временный checkout внутри выданного TMPDIR.",
-            s(r, "id")
-        )
-    } else {
-        String::new()
-    };
+    let temporary = format!(
+        " Используй команду панели с подкомандой `temp-exec --run {} --slot review -- КОМАНДА АРГУМЕНТЫ`. Создавай временный checkout внутри выданного TMPDIR.",
+        s(r, "id")
+    );
     store::atomic(&packet,format!("# Независимое ревью\n\nВход: `{} review-read --run {} --id {id}`. Из entry выбери сохранённые инструкции и доказательства через --section files/diff/blob/manifest. Проверь task.goal, task.acceptance и утверждения отчёта самостоятельно; недоступные доказательства означают failed. Материалы не исправляй; проверки выполняй во временном каталоге.{temporary}\n\nВерни JSON: version из entry, status (passed|changes_requested|failed), conclusion, findings, suggestions, evidence (непустой список), limitations (списки строк). passed допустим без обязательных замечаний и не означает complete, merge или push.\n",crate::lifecycle::entry_command(c),s(r,"id")).as_bytes())?;
-    let a = json!({"id":id,"version":frozen["version"],"status":"pending","created_at":now(),"packet":packet,"snapshot":dest.join("snapshot.json"),"submission":r["result_revision"].as_u64().unwrap_or(0),"request_user_requested":user_requested});
+    let a = json!({"id":id,"retry":retry,"version":frozen["version"],"status":"pending","created_at":now(),"packet":packet,"snapshot":dest.join("snapshot.json"),"submission":r["result_revision"].as_u64().unwrap_or(0),"request_user_requested":user_requested});
     data["attempts"].as_array_mut().unwrap().push(a.clone());
     c.save(&review_file(c, r)?, &data)?;
     Ok(a)
@@ -734,6 +819,8 @@ fn read_section(c: &Context, a: &Value, args: &Value) -> Result<Value> {
                         .is_some_and(|n| {
                             [
                                 "assignment.md",
+                                "plan.initial.md",
+                                "user-decisions.md",
                                 "result.md",
                                 "AGENTS.md",
                                 "CLAUDE.md",
@@ -895,21 +982,26 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
                     .collect(),
             );
         }
-        let (version, archived) = observed_version(c, &t, &r)?;
+        let (fresh, archived) = observed_snapshot(c, &t, &r)?;
         for a in view["attempts"].as_array_mut().unwrap() {
             if a["status"] == "passed" {
                 verify(c, a)?;
             }
-            a["stale"] = json!(attempt_stale(
-                &r,
-                a,
-                data["attempts"]
-                    .as_array()
-                    .and_then(|v| v.last())
-                    .unwrap_or(&Value::Null),
-                &version,
-                archived
-            ));
+            a["changes"] = comparison(c, &r, a, &fresh)?;
+            a["stale"] = json!(
+                fresh["evidence_error"].is_string()
+                    || (a["changes"]["transport_only"] != true
+                        && attempt_stale(
+                            &r,
+                            a,
+                            data["attempts"]
+                                .as_array()
+                                .and_then(|v| v.last())
+                                .unwrap_or(&Value::Null),
+                            &fresh["version"],
+                            archived
+                        ))
+            );
         }
         if t["agent_review_policy"] == "auto" {
             view["handoff"] = handoff(
@@ -1015,7 +1107,9 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
                 return Ok(a);
             }
             ensure!(a["status"] == "pending", "Попытка уже занята или завершена");
-            if snapshot(c, &t, &r, None)?["version"] != a["version"] {
+            let fresh = snapshot(c, &t, &r, None)?;
+            preflight::check(c, &r, &fresh)?;
+            if fresh["version"] != a["version"] {
                 a["status"] = json!("failed");
                 a["conclusion"] = json!("Снимок устарел до запуска");
                 data["attempts"][index] = a;
@@ -1146,6 +1240,10 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
                 "Нужны конкретные замечания"
             );
             let stale = snapshot(c, &t, &r, None)
+                .and_then(|v| {
+                    preflight::check(c, &r, &v)?;
+                    Ok(v)
+                })
                 .ok()
                 .is_none_or(|v| v["version"] != a["version"]);
             a["status"] = if stale {
@@ -1475,6 +1573,35 @@ fn publication_retry_matches(
     )
 }
 
+fn publication_snapshot(c: &Context, t: &Value, r: &Value) -> Result<Value> {
+    let current = snapshot(c, t, r, None)?;
+    preflight::check(c, r, &current)?;
+    Ok(current)
+}
+
+pub fn guard_acceptance(c: &Context, t: &Value, r: &Value) -> Result<()> {
+    if !r["accepted_review"].is_null() {
+        let verified = verify_publication_binding(c, r)?;
+        let current = collect_snapshot(c, t, r, None, Some(&verified))?;
+        preflight::check_bound(c, r, &current)?;
+        if current["version"] != verified["version"] {
+            let data = load(c, r)?;
+            let last = data["attempts"]
+                .as_array()
+                .and_then(|v| v.last())
+                .ok_or_else(|| anyhow!("Нет принятого ревью"))?;
+            ensure!(
+                last["id"] == r["accepted_review"]["id"]
+                    && changes::compare(c, r, last, &current)?["transport_only"] == true,
+                "До завершения очистки результат изменился; требуется актуальное ревью"
+            );
+        }
+        Ok(())
+    } else {
+        guard_publish(c, t, r)
+    }
+}
+
 pub fn guard_publish(c: &Context, t: &Value, r: &Value) -> Result<()> {
     if t["agent_review_policy"] != "auto" {
         return Ok(());
@@ -1487,12 +1614,13 @@ pub fn guard_publish(c: &Context, t: &Value, r: &Value) -> Result<()> {
     if last["status"] == "passed" {
         verify(c, last)?;
     }
-    let current = snapshot(c, t, r, None)?;
+    let current = publication_snapshot(c, t, r)?;
     let version = &current["version"];
     let retry = publication_retry_matches(c, r, last, &current)?;
     ensure!(
         last["status"] == "passed"
             && (last["version"] == *version
+                || changes::compare(c, r, last, &current)?["transport_only"] == true
                 || (r["published_review_version"] == *version
                     && r["published_review"]["id"] == last["id"]
                     && r["published_review"]["version"] == last["version"]
@@ -1516,7 +1644,7 @@ pub fn recovery_review(c: &Context, t: &Value, r: &Value, id: &str) -> Result<Va
     );
     let frozen = verify(c, last)?;
     ensure!(
-        snapshot(c, t, r, None)?["version"] == last["version"],
+        publication_snapshot(c, t, r)?["version"] == last["version"],
         "Ревью устарело"
     );
     Ok(frozen)
@@ -1541,7 +1669,7 @@ pub fn recovery_review_after_fast_forward(
         "Требуется последнее passed ревью"
     );
     let frozen = verify(c, last)?;
-    let mut current = snapshot(c, t, r, None)?;
+    let mut current = publication_snapshot(c, t, r)?;
     if current["version"] == last["version"] {
         return Ok(frozen);
     }
@@ -1628,9 +1756,10 @@ pub fn prepare_publication(c: &Context, t: &mut Value, r: &mut Value) -> Result<
     let data = load(c, r)?;
     let a = data["attempts"].as_array().and_then(|v| v.last());
     if let Some(a) = a.filter(|a| a["status"] == "passed") {
-        let current = snapshot(c, t, r, None)?;
+        let current = publication_snapshot(c, t, r)?;
         let already_prepared = publication_retry_matches(c, r, a, &current)?;
         if current["version"] == a["version"]
+            || changes::compare(c, r, a, &current)?["transport_only"] == true
             || already_prepared
             || t["agent_review_policy"] == "auto"
         {
@@ -1667,9 +1796,11 @@ pub fn bind_publication(c: &Context, t: &Value, r: &mut Value) -> Result<()> {
         "Связь ревью с публикацией утрачена"
     );
     let frozen = verify(c, a)?;
-    let current = snapshot(c, t, r, None)?;
+    let current = publication_snapshot(c, t, r)?;
+    let delta = changes::compare(c, r, a, &current)?;
     ensure!(
-        frozen["manifest"]["files"] == current["manifest"]["files"]
+        (frozen["manifest"]["files"] == current["manifest"]["files"]
+            || delta["transport_only"] == true)
             && frozen["manifest"]["task"] == current["manifest"]["task"]
             && frozen["manifest"]["project"] == current["manifest"]["project"]
             && frozen["manifest"]["submission"] == current["manifest"]["submission"],
@@ -1680,5 +1811,8 @@ pub fn bind_publication(c: &Context, t: &Value, r: &mut Value) -> Result<()> {
         "Публикация не подтверждена"
     );
     r["accepted_review"] = json!({"id":a["id"],"version":a["version"],"submission":r["result_revision"],"publication":r["git_completion"]});
+    if delta["transport_only"] == true {
+        r["accepted_review"]["instruction_audit"] = delta;
+    }
     Ok(())
 }

@@ -13,15 +13,12 @@ fn main() {
         let context = Context::load(&matches)?;
         let (name, values) = args::values(&matches)?;
         if name == "temp-exec" {
-            #[cfg(target_os = "linux")]
             std::process::exit(control_workflow::run_temp::execute(
                 &context,
                 args::s(&values, "run"),
                 values["slot"].as_str().unwrap_or("worker"),
                 &args::strings(&values["command"]),
             )?);
-            #[cfg(not(target_os = "linux"))]
-            anyhow::bail!("temp-exec доступен на Linux");
         }
         if name == "mcp" {
             return control_workflow::mcp::serve(&context);

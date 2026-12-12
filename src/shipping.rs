@@ -19,6 +19,15 @@ use std::{
 };
 #[path = "resources.rs"]
 mod resources;
+pub fn build_info() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "source": env!("CONTROL_WORKFLOW_SOURCE"),
+        "commit": option_env!("CONTROL_WORKFLOW_COMMIT"),
+        "dirty": option_env!("CONTROL_WORKFLOW_DIRTY").map(|v| v == "true"),
+    })
+}
+
 pub fn which(name: &str) -> Option<PathBuf> {
     if name.contains('/') {
         let p = PathBuf::from(name);
@@ -29,7 +38,7 @@ pub fn which(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file() && p.metadata().is_ok_and(|m| m.mode() & 0o111 != 0))
 }
 pub fn doctor(c: &Context) -> Result<Value> {
-    let mut v = json!({"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"adapter":c.settings["adapter"],"capabilities":external::capabilities(s(&c.settings,"adapter")),"process_identity":external::identity(std::process::id() as i64).is_some(),"machine_identity":!external::machine_id()?.is_empty()});
+    let mut v = json!({"build":build_info(),"platform":std::env::consts::OS,"version":env!("CARGO_PKG_VERSION"),"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"adapter":c.settings["adapter"],"capabilities":external::capabilities(s(&c.settings,"adapter")),"process_identity":external::identity(std::process::id() as i64).is_some(),"machine_identity":!external::machine_id()?.is_empty()});
     for (k, dir) in [
         ("state_writable", &c.root),
         ("bindings_writable", &c.bindings),
@@ -189,7 +198,7 @@ pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
     write("LICENSE", include_bytes!("../LICENSE"), false)?;
     store::save_raw(
         &stage.path().join("distribution-rust.json"),
-        &json!({"schema_version":1,"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"files":files}),
+        &json!({"schema_version":1,"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"build":build_info(),"files":files}),
     )?;
     let backup = if target.exists() {
         let temp = tempfile::Builder::new()
@@ -206,7 +215,7 @@ pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
         fs::rename(from, to)
     })?;
     Ok(
-        json!({"program_root":target,"files":files.as_object().unwrap().len(),"backup":backup,"state_copied":false}),
+        json!({"build":build_info(),"program_root":target,"files":files.as_object().unwrap().len(),"backup":backup,"state_copied":false}),
     )
 }
 
@@ -469,7 +478,7 @@ pub fn update(c: &Context, version: Option<&str>, check: bool) -> Result<Value> 
     };
     if check || chosen.strip_prefix('v') == Some(current) {
         return Ok(
-            json!({"current":current,"available":chosen,"platform":platform,"status":if check {"checked"} else {"unchanged"}}),
+            json!({"build":build_info(),"current":current,"available":chosen,"platform":platform,"status":if check {"checked"} else {"unchanged"}}),
         );
     }
     let archive = format!("control-workflow-{chosen}-{platform}.tar.gz");

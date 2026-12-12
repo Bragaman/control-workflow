@@ -1,6 +1,10 @@
 // Resources embedded for independent native distribution.
 pub const FILES: &[(&str, &str)] = &[
     (
+        "scripts/agent-retro.py",
+        include_str!("../scripts/agent-retro.py"),
+    ),
+    (
         "config/model-policy.json",
         include_str!("../config/model-policy.json"),
     ),
