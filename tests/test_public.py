@@ -68,6 +68,12 @@ class PublicInstallTests(unittest.TestCase):
         prefix = self.root / 'программа с пробелами'
         installed = json.loads(self.call(BINARY, 'install', '--prefix', prefix).stdout)
         self.assertFalse(installed['state_copied'])
+        build = installed['build']
+        self.assertEqual(json.loads((prefix / 'distribution-rust.json').read_text())['build'], build)
+        self.assertIn(build['source'], ('checkout', 'release', 'unknown'))
+        self.assertIn(build['commit'] or 'unknown', self.call(prefix / 'bin/control-workflow', '--version').stdout)
+        self.assertIn(build['source'], self.call(prefix / 'bin/control-workflow', '--version').stdout)
+        self.assertEqual((prefix / 'scripts/agent-retro.py').read_bytes(), (ROOT / 'scripts/agent-retro.py').read_bytes())
         state = self.root / 'state-instance'; bindings = self.root / 'machine-bindings'
         config = self.root / 'user.json'; config.write_text('{"schema_version": 1}')
         script = prefix / 'bin/control-workflow'
@@ -90,7 +96,7 @@ class PublicInstallTests(unittest.TestCase):
         self.assertTrue(Path(updated['backup']).is_dir())
         self.assertEqual(before, {str(p.relative_to(state)): p.read_bytes() for p in state.rglob('*') if p.is_file()})
         self.assertEqual(config_before, config.read_bytes())
-        self.call(script, *cli, 'environment')
+        self.assertEqual(json.loads(self.call(script, *cli, 'environment').stdout)['build'], build)
         for destination in (self.root / '.agents/skills', self.root / '.claude/skills'):
             self.call(script, 'skills', '--destination', destination, '--action', 'check')
             self.call(script, 'skills', '--destination', destination, '--action', 'remove')
@@ -134,6 +140,7 @@ class PublicInstallTests(unittest.TestCase):
         config = self.root / 'config.json'; config.write_text('{"schema_version":1}')
         args = ['--state-root', state, '--config', config, 'update']
         checked = json.loads(self.call(script, *args, '--check').stdout)
+        self.assertEqual(checked['build'], old['build'])
         self.assertEqual((checked['current'], checked['available']), ('0.0.0', tag))
         (releases / 'SHA256SUMS').write_text(f'{"0" * 64}  {name}\n')
         self.call(script, *args, ok=False)

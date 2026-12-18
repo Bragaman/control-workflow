@@ -699,6 +699,42 @@
         "integer": false
       },
       {
+        "name": "request",
+        "flags": [
+          "--request"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "assumptions",
+        "flags": [
+          "--assumptions"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "expected_result",
+        "flags": [
+          "--expected-result"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
         "name": "code",
         "flags": [
           "--code",
@@ -865,6 +901,42 @@
         "name": "acceptance",
         "flags": [
           "--acceptance"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "request",
+        "flags": [
+          "--request"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "assumptions",
+        "flags": [
+          "--assumptions"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "expected_result",
+        "flags": [
+          "--expected-result"
         ],
         "required": false,
         "default": null,

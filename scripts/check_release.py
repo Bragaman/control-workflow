@@ -24,7 +24,12 @@ def main():
             if path.is_absolute() or '..' in path.parts or hashlib.sha256((root / path).read_bytes()).hexdigest() != expected:
                 raise ValueError(f'Invalid package file: {name}')
         binary = subprocess.check_output([str(root / 'bin/control-workflow'), '--version'], text=True).strip()
-        if binary != f"control-workflow {manifest['version']}" and not binary.startswith(f"control-workflow {manifest['version']} (commit "):
+        build = manifest['build']
+        commit = build['commit'] or 'unknown'
+        if build['dirty']:
+            commit += '-dirty'
+        expected = f"control-workflow {manifest['version']} (commit {commit}, {build['source']})"
+        if build['version'] != manifest['version'] or binary != expected:
             raise ValueError('Package binary and manifest versions differ')
         print('Package manifest verified')
         return
@@ -36,7 +41,8 @@ def main():
     lock = tomllib.loads(Path('Cargo.lock').read_text())
     versions = [p['version'] for p in lock['package'] if p['name'] == 'control-workflow']
     binary = subprocess.check_output(['target/release/control-workflow', '--version'], text=True).strip()
-    if cargo != version or versions != [version] or binary != f'control-workflow {version}':
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    if cargo != version or versions != [version] or binary != f'control-workflow {version} (commit {head}, release)':
         raise ValueError(f'Version mismatch: tag={version}, Cargo={cargo}, lock={versions}, binary={binary}')
     print(f'Validated {tag}')
 
