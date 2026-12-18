@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+pub const FREEHAND: &str = "hc-freehand";
 pub const ADAPTER: &str = "hc-codex";
 
 #[derive(Debug)]
@@ -91,7 +92,7 @@ pub(crate) fn retry(c: &Context, operation: &str) -> String {
 }
 
 pub fn enabled(record: &Value) -> bool {
-    record["adapter"] == ADAPTER
+    record["adapter"] == ADAPTER || record["adapter"] == FREEHAND
 }
 
 pub(crate) fn executable(c: &Context) -> &str {
@@ -557,12 +558,16 @@ pub fn launch(c: &Context, id: &str, cwd: &Path, t: &mut Value, r: &mut Value) -
         "HERDR_WORKSPACE_ID",
         "-u",
         "CODEX_THREAD_ID",
-        "codex",
     ]
     .into_iter()
     .map(str::to_owned)
     .collect();
-    argv.extend(external::agent_args(c, r, t, cwd, &assignment));
+    if r["adapter"] == FREEHAND {
+        argv.extend(crate::freehand::argv(c, r, t, cwd, &assignment)?);
+    } else {
+        argv.push("codex".into());
+        argv.extend(external::agent_args(c, r, t, cwd, &assignment));
+    }
     r["cwd"] = json!(cwd);
     r["launch_argv"] = json!(argv);
     r["agent_start_intent"] = json!(true);
@@ -595,6 +600,11 @@ pub fn client(c: &Context, r: &Value, v: Option<&Value>) -> Value {
     let mut result = json!({"machine":r["herdr_namespace"]["machine"],"core_id":r["herdr_namespace"]["core"],
         "session":r["herdr_session"],"address":address,"space":r["workspace"],"tab":r["tab"],
         "terminal_state":v.map(|t| &t["state"]),"agent_status":v.map(|t| &t["status"])});
+    if r["adapter"] == FREEHAND {
+        result["hint"] = json!(
+            "Откройте вкладку FreeHand. Проверьте запрос доверия каталогу и вход (freehand login). Если задание осталось в строке ввода, отправьте его после входа. Статус live подтверждает только терминал."
+        );
+    }
     if let Some(error) = r["hc_desktop"]["error"].as_str() {
         result["desktop_layout_error"] = json!(error);
     }

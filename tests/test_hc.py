@@ -131,6 +131,62 @@ class CoreTransportTests(unittest.TestCase):
     def desktop(self):
         return json.loads((self.root / 'original-desktop.json').read_text())
 
+    def freehand_settings(self):
+        self.config.write_text(json.dumps({'adapter': 'hc-codex', 'model_policy': 'builtin'}))
+        exe = self.root / 'bin/freehand test'
+        (self.root / 'bindings/runtime.json').write_text(json.dumps(
+            {'hc_session': 'workers', 'freehand_executable': str(exe)}))
+        return exe
+
+    def test_freehand_desktop_and_lost_reply(self):
+        exe = self.freehand_settings()
+        exe.touch(mode=0o755)
+        self.fault.write_text('lost-reply')
+        opened = self.cli('open', 'task1', '--executor', 'freehand', '--profile', 'sol-high')[0]
+        run = self.wait_run(opened['run'])
+        self.assertEqual(run['adapter'], 'hc-freehand')
+        self.assertEqual(run['access_policy'], 'host-permissions')
+        self.assertFalse(run['capabilities']['turn_events'])
+        terminal = json.loads((self.root / 'original.json').read_text())
+        argv = terminal['argv']
+        self.assertEqual(argv[-8:-1], [str(exe), '--provider', 'openai-responses',
+                                       '--model', run['model'], '--effort', 'high'])
+        self.assertNotIn('-p', argv)
+        self.assertIn(str(Path(opened['state']).with_name('assignment.md')), argv[-1])
+        self.assertEqual(terminal['cwd'], run['cwd'])
+        space, = self.desktop()['value']['spaces']
+        self.assertEqual(space['tabs'][0]['id'], run['tab'])
+        for flags in ([], ['--executor', 'freehand']):
+            again = self.cli('open', 'task1', *flags)[0]
+            self.assertEqual(again['run'], run['id'])
+            self.assertEqual(again['hc']['attach']['argv'][-1], 'original/t1')
+        self.cli('open', 'task1', '--executor', 'freehand-headless', ok=False)
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 1)
+        self.cli('complete', 'task1', '--status', 'cancelled')
+        self.assertEqual(self.desktop()['value']['spaces'], [])
+
+    def test_freehand_hc_retry_preserves_choice_and_missing_cli(self):
+        self.freehand_settings()
+        self.fault.write_text('socket-denied')
+        err = self.cli('open', 'task1', '--executor', 'freehand', '--profile', 'sol', ok=False)[0]
+        self.assertIn('--executor freehand', err['next_action'])
+        self.assertIn('--profile sol', err['next_action'])
+        self.fault.write_text('')
+        run = self.cli('start', 'task1', '--executor', 'freehand')['run']
+        self.assertIn('freehand-ai', self.wait_run(run, 'launch_failed')['error'])
+        self.assertFalse((self.root / 'spawns').exists())
+
+    def test_freehand_hc_unknown_start_never_resubmits(self):
+        self.freehand_settings().touch(mode=0o755)
+        self.fault.write_text('disconnected')
+        run = self.cli('start', 'task1', '--executor', 'freehand')['run']
+        self.wait_run(run, 'launch_failed')
+        self.cli('open', 'task1', '--executor', 'freehand', ok=False)
+        self.fault.write_text('')
+        recovered = self.cli('open', 'task1')[0]
+        self.assertEqual((recovered['run'], recovered['action']), (run, 'recovered'))
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 1)
+
     def test_layout_groups_by_first_repository_and_keeps_tabs_separate(self):
         repos = [self.root / parent / 'repo' for parent in ('first', 'second')]
         for repo in repos:

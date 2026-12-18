@@ -318,7 +318,14 @@ pub fn execute(c: &Context, name: &str, a: &Value) -> Result<Value> {
         name if name.starts_with("schedule-") => crate::schedule::handle(c, name, a),
         "start" => {
             let _lock = c.lock()?;
-            lifecycle::start(c, s(a, "id"), false, false, a["profile"].as_str())
+            lifecycle::start(
+                c,
+                s(a, "id"),
+                false,
+                false,
+                a["profile"].as_str(),
+                a["executor"].as_str(),
+            )
         }
         "open" => lifecycle::open(c, a),
         "_launch" => lifecycle::launch(c, s(a, "run")),
@@ -533,6 +540,12 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
         "show" => c.read(&c.path(s(a, "kind"), id)?),
         "run" => {
             let mut r = c.read(&c.run_file(id)?)?;
+            if crate::freehand::enabled(&r) {
+                let _lock = c.lock()?;
+                r = c.read(&c.run_file(id)?)?;
+                crate::freehand::reconcile(c, &mut r)?;
+                r["freehand"] = crate::freehand::inspect(&r);
+            }
             if r["status"] == "launching"
                 && external::launcher_state(&r) == external::ProcessState::Absent
                 && r["agent_start_intent"] != true
@@ -591,6 +604,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                         "agent_session",
                         "capabilities",
                         "hc",
+                        "freehand",
                         "adapter",
                         "launcher_diagnostic",
                         "seconds_since_update",
@@ -678,7 +692,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
             t["status"] = json!("ready");
             c.update(&mut r, &mut t)?;
             Ok(
-                json!({"task":id,"status":"ready","warning":"Процесс herdr не остановлен. Перед повторным запуском убедитесь, что прежний исполнитель прекратил работу"}),
+                json!({"task":id,"status":"ready","warning":"Процесс исполнителя не остановлен. Перед повторным запуском убедитесь, что прежний исполнитель прекратил работу"}),
             )
         }
         "accept" => {
@@ -1011,7 +1025,7 @@ pub fn accept(c: &Context, t: &mut Value, r: &mut Value, by: &str, note: &str) -
 }
 pub fn notification(c: &Context, title: &str, body: &str, r: Option<&Value>) -> Result<Value> {
     let mut n = json!({"title":title,"body":body,"created_at":now(),"delivered":false,"run":r.map(|v|&v["id"])});
-    if r.is_some_and(crate::hc::enabled) {
+    if r.is_some_and(|r| crate::hc::enabled(r) || crate::freehand::enabled(r)) {
         n["channel"] = json!("workflow");
         c.save(&c.path("notifications", &key("notice-"))?, &n)?;
         return Ok(n);

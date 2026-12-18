@@ -1055,6 +1055,21 @@
         "multiple": false,
         "integer": false,
         "choices": null
+      },
+      {
+        "name": "executor",
+        "flags": [
+          "--executor"
+        ],
+        "default": null,
+        "required": false,
+        "boolean": false,
+        "multiple": false,
+        "integer": false,
+        "choices": [
+          "freehand",
+          "freehand-headless"
+        ]
       }
     ]
   },
@@ -1082,6 +1097,21 @@
         "multiple": false,
         "integer": false,
         "choices": null
+      },
+      {
+        "name": "executor",
+        "flags": [
+          "--executor"
+        ],
+        "default": null,
+        "required": false,
+        "boolean": false,
+        "multiple": false,
+        "integer": false,
+        "choices": [
+          "freehand",
+          "freehand-headless"
+        ]
       }
     ]
   },

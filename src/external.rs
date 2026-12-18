@@ -477,7 +477,9 @@ impl Context {
         )
     }
     pub fn new_namespace(&self) -> Result<Value> {
-        if crate::hc::enabled(&self.settings) {
+        if crate::freehand::enabled(&self.settings) {
+            Ok(json!({"machine":machine_id()?, "uid":unsafe{libc::getuid()}, "kind":"local"}))
+        } else if crate::hc::enabled(&self.settings) {
             crate::hc::namespace(
                 self,
                 self.machine["hc_session"].as_str().unwrap_or("default"),
@@ -488,6 +490,14 @@ impl Context {
         }
     }
     pub fn check_namespace(&self, r: &Value) -> Result<()> {
+        if crate::freehand::enabled(r) {
+            ensure!(
+                r["herdr_namespace"]["machine"] == machine_id()?
+                    && r["herdr_namespace"]["uid"] == unsafe { libc::getuid() },
+                "FreeHand принадлежит другой машине или пользователю; видимость процесса неизвестна, повтор запрещён"
+            );
+            return Ok(());
+        }
         if crate::hc::enabled(r) {
             return crate::hc::check(self, r);
         }
@@ -501,7 +511,11 @@ impl Context {
     }
 }
 pub fn capabilities(adapter: &str) -> Value {
-    if adapter == crate::hc::ADAPTER {
+    if adapter == crate::hc::FREEHAND {
+        json!({"interactive_start":true,"assignment_confirmation":false,"resume_by_id":false,"session_id_capture":false,"turn_events":false,"platforms_tested":["linux"],"experimental":true})
+    } else if adapter == crate::freehand::ADAPTER {
+        json!({"interactive_start":false,"headless_start":true,"assignment_confirmation":false,"resume_by_id":false,"session_id_capture":false,"turn_events":false,"platforms_tested":["linux"],"experimental":true})
+    } else if adapter == crate::hc::ADAPTER {
         json!({"interactive_start":true,"assignment_confirmation":true,"resume_by_id":false,"session_id_capture":false,"turn_events":true,"platforms_tested":["linux"]})
     } else if adapter == "herdr-claude" {
         json!({"interactive_start":true,"assignment_confirmation":true,"resume_by_id":false,"session_id_capture":false,"turn_events":false,"platforms_tested":[],"experimental":true})

@@ -3,7 +3,7 @@ use crate::{
     config::{Context, location},
     core::{self, extend},
     external::{self, error_code, launcher_may_be_alive},
-    git, hc,
+    freehand, git, hc,
     store::{self, key, now},
 };
 use anyhow::{Result, anyhow, bail, ensure};
@@ -254,6 +254,13 @@ pub fn require_absent(c: &Context, r: &Value) -> Result<()> {
         "Неизвестен результат создания Git worktree: {}; сначала сверьте Git и состояние запуска",
         s(r, "id")
     );
+    if freehand::enabled(r) {
+        ensure!(
+            freehand::process_state(r) == external::ProcessState::Absent,
+            "FreeHand ещё работает либо видимость процесса неизвестна; повтор запрещён"
+        );
+        return Ok(());
+    }
     if hc::enabled(r) {
         ensure!(hc::terminal(c, r)?.is_none(), "Терминал hc ещё работает");
         return Ok(());
@@ -492,8 +499,11 @@ pub fn mark_recovered(c: &Context, r: &mut Value, t: &mut Value) -> Result<()> {
     }
     r["status"] = json!("running");
     t["status"] = json!("running");
-    r["progress"] =
-        json!("Старт восстановлен: агент и путь задания подтверждены в созданном терминале");
+    r["progress"] = json!(if freehand::enabled(r) {
+        "Старт восстановлен: процесс FreeHand удерживает lease сохранённого запуска"
+    } else {
+        "Старт восстановлен: агент и путь задания подтверждены в созданном терминале"
+    });
     c.update(r, t)
 }
 pub fn start(
@@ -502,9 +512,10 @@ pub fn start(
     reopen: bool,
     repair: bool,
     requested: Option<&str>,
+    executor: Option<&str>,
 ) -> Result<Value> {
     let t = c.task(id)?;
-    let (_, r) = start_task(c, t, reopen, repair, requested)?;
+    let (_, r) = start_task(c, t, reopen, repair, requested, executor)?;
     Ok(json!({"run":r["id"],"status":"launching","state":c.run_file(s(&r, "id"))?}))
 }
 
@@ -514,9 +525,22 @@ fn start_task(
     reopen: bool,
     repair: bool,
     requested: Option<&str>,
+    executor: Option<&str>,
 ) -> Result<(Value, Value)> {
+    let mut selected_context = c.clone();
+    if let Some(executor) = executor {
+        selected_context.settings["adapter"] = json!(match executor {
+            "freehand" if hc::enabled(&c.settings) => hc::FREEHAND,
+            "freehand" | "freehand-headless" => freehand::ADAPTER,
+            _ => bail!("Неизвестный executor"),
+        });
+    }
+    let c = &selected_context;
     crate::review::guard_restart(c, &t)?;
     let run_profile = core::profile_for_run(c, &t, requested)?;
+    if freehand::selected(&c.settings) {
+        freehand::validate(&run_profile)?;
+    }
     ensure!(
         reopen || ["backlog", "ready"].contains(&s(&t, "status")),
         "Запуск разрешён для backlog/ready. Для blocked сохраните answer и продолжите текущий запуск; для прерванной — interrupt"
@@ -670,7 +694,7 @@ fn start_task(
     } else {
         None
     };
-    if !hc::enabled(&c.settings) {
+    if !hc::enabled(&c.settings) && !freehand::enabled(&c.settings) {
         if t["code"] == true {
             ensure!(
                 p["layout_pending"].is_null(),
@@ -720,6 +744,9 @@ fn start_task(
         extend(&mut t, run_profile.clone());
     }
     let mut r = json!({"id":id,"task":t["id"],"project":p["id"],"status":"launching","created_at":now(),"updated_at":now(),"repositories":repos,"worktrees":[],"previous_run":t["active_run"],"workspace":null,"tab":null,"pane":null,"worker_pid":null,"herdr_session":ns["session"],"herdr_namespace":ns,"adapter":c.settings["adapter"],"capabilities":external::capabilities(s(&c.settings,"adapter")),"access_policy":if c.settings["adapter"]=="herdr-claude"{"default"}else{"workspace-write"},"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"git_mode":t["git_mode"].as_str().unwrap_or("main")});
+    if freehand::selected(&r) {
+        r["access_policy"] = json!("host-permissions");
+    }
     extend(&mut r, run_profile);
     if let Some(prev) = &previous
         && let Some(wts) = prev["worktrees"].as_array().filter(|w| !w.is_empty())
@@ -821,8 +848,11 @@ fn summary(c: &Context, t: &Value, r: Option<&Value>, action: &str) -> Result<Va
     let mut v = json!({"task":t["id"],"title":t["title"],"status":t["status"],"goal":t["goal"],"action":action});
     let dir = if let Some(r) = r {
         extend(&mut v, core::run_context(r));
+        v["adapter"] = r["adapter"].clone();
+        if freehand::enabled(r) {
+            v["freehand"] = freehand::inspect(r);
+        }
         if hc::enabled(r) {
-            v["adapter"] = r["adapter"].clone();
             v["hc"] = if matches!(action, "result" | "awaiting_answer") {
                 hc::inspect(c, r)
             } else {
@@ -877,7 +907,25 @@ fn summary(c: &Context, t: &Value, r: Option<&Value>, action: &str) -> Result<Va
     }
     Ok(v)
 }
-fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
+fn check_executor(executor: Option<&str>, r: &Value) -> Result<()> {
+    ensure!(
+        match executor {
+            None => true,
+            Some("freehand") => freehand::selected(r),
+            Some("freehand-headless") => freehand::enabled(r),
+            _ => false,
+        },
+        "--executor требует нового запуска; текущий исполнитель {} ещё используется",
+        s(r, "adapter")
+    );
+    Ok(())
+}
+fn open_one(
+    c: &Context,
+    id: &str,
+    requested: Option<&str>,
+    executor: Option<&str>,
+) -> Result<Value> {
     let mut t = c.task(id)?;
     let selected = requested
         .map(|name| core::profile_for_run(c, &t, Some(name)))
@@ -888,8 +936,8 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
         .transpose()?;
     if ["done", "cancelled", "review"].contains(&s(&t, "status")) {
         ensure!(
-            requested.is_none(),
-            "--profile требует нового запуска; задача находится в {}",
+            requested.is_none() && executor.is_none(),
+            "--profile/--executor требуют нового запуска; задача находится в {}",
             t["status"]
         );
         if t["status"] == "review"
@@ -903,6 +951,7 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
     if let Some(r) = &mut r
         && r["status"] == "blocked"
     {
+        check_executor(executor, r)?;
         crate::policy::check_reuse(selected.as_ref(), r)?;
         if hc::retry_desktop(c, r) {
             c.update(r, &mut t)?;
@@ -910,8 +959,9 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
         return summary(c, &t, Some(r), "awaiting_answer");
     }
     if let Some(mut r) = r {
+        freehand::reconcile(c, &mut r)?;
         reconcile_launcher(c, &mut r)?;
-        if !hc::enabled(&r) {
+        if !hc::enabled(&r) && !freehand::enabled(&r) {
             let ns = c.namespace(None)?;
             ensure!(
                 (!r["herdr_namespace"].is_null() && r["herdr_namespace"] == ns)
@@ -920,16 +970,47 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
             );
         }
         if launcher_may_be_alive(&r) {
+            check_executor(executor, &r)?;
             ensure!(
                 external::launcher_state(&r) != external::ProcessState::Unknown,
                 "Видимость launcher неизвестна (PID namespace или недоступный lease); повторный запуск запрещён. Сверьте подготовитель с хоста и docs/recovery.md"
             );
             c.check_namespace(&r)?;
             crate::policy::check_reuse(selected.as_ref(), &r)?;
-            return summary(c, &t, Some(&r), "preparing");
+            return summary(
+                c,
+                &t,
+                Some(&r),
+                if freehand::enabled(&r) && r["status"] == "running" {
+                    "existing"
+                } else {
+                    "preparing"
+                },
+            );
         }
-        if hc::enabled(&r) {
+        if freehand::enabled(&r) {
+            c.check_namespace(&r)?;
+            let state = freehand::process_state(&r);
+            ensure!(
+                state != external::ProcessState::Unknown,
+                "Видимость процесса FreeHand неизвестна; повтор запрещён. Проверьте freehand.lock и freehand.log на машине исполнителя"
+            );
+            if state == external::ProcessState::Alive {
+                check_executor(executor, &r)?;
+                crate::policy::check_reuse(selected.as_ref(), &r)?;
+                let action =
+                    if ["launching", "launch_failed", "interrupted"].contains(&s(&r, "status")) {
+                        crate::review::guard_restart(c, &t)?;
+                        mark_recovered(c, &mut r, &mut t)?;
+                        "recovered"
+                    } else {
+                        "existing"
+                    };
+                return summary(c, &t, Some(&r), action);
+            }
+        } else if hc::enabled(&r) {
             if let Some(v) = hc::terminal(c, &r)? {
+                check_executor(executor, &r)?;
                 let needs_identity = r["pane"].is_null() || r["hc_created_ms"].is_null();
                 hc::confirm(&mut r, &v)?;
                 crate::policy::check_reuse(selected.as_ref(), &r)?;
@@ -958,6 +1039,7 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
             if let Some(pane) = current_pane(c, &r)?
                 && !pane["agent"].is_null()
             {
+                check_executor(executor, &r)?;
                 ensure!(
                     pane["agent"] == external::agent_kind(c, &r)
                         && agent_state(c, &r)? == "confirmed",
@@ -995,7 +1077,7 @@ fn open_one(c: &Context, id: &str, requested: Option<&str>) -> Result<Value> {
         s(&t, "status")
     );
     let reopen = !t["active_run"].is_null();
-    let (t, r) = start_task(c, t, reopen, true, requested)?;
+    let (t, r) = start_task(c, t, reopen, true, requested, executor)?;
     summary(c, &t, Some(&r), "preparing")
 }
 pub fn open(c: &Context, a: &Value) -> Result<Value> {
@@ -1006,7 +1088,7 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
             continue;
         }
         let _lock = c.lock()?;
-        match open_one(c, &id, a["profile"].as_str()) {
+        match open_one(c, &id, a["profile"].as_str(), a["executor"].as_str()) {
             Ok(v) => results.push(v),
             Err(e) => {
                 let hc_unavailable = e.is::<hc::ConnectionUnavailable>();
@@ -1014,6 +1096,9 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
                     let mut operation = format!("open {}", quote(&id));
                     if let Some(profile) = a["profile"].as_str() {
                         operation.push_str(&format!(" --profile {}", quote(profile)));
+                    }
+                    if let Some(executor) = a["executor"].as_str() {
+                        operation.push_str(&format!(" --executor {}", quote(executor)));
                     }
                     hc::retry(c, &operation)
                 } else {
@@ -1186,6 +1271,9 @@ fn launch_inner(c: &Context, id: &str) -> Result<Value> {
         )?
     };
     ensure!(cwd.is_dir(), "Не найден рабочий каталог: {}", cwd.display());
+    if freehand::enabled(&r) {
+        return freehand::launch(c, id, &cwd);
+    }
     if hc::enabled(&r) {
         return hc::launch(c, id, &cwd, &mut t, &mut r);
     }

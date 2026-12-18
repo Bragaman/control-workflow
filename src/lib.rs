@@ -4,6 +4,7 @@ pub mod casefold;
 pub mod config;
 pub mod core;
 pub mod external;
+pub mod freehand;
 pub mod git;
 pub mod hc;
 pub mod lifecycle;

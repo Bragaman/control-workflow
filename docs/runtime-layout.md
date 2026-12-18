@@ -3,7 +3,7 @@
 По умолчанию state расположен вне программы: Linux — XDG_STATE_HOME/control-workflow
 (иначе ~/.local/state/control-workflow); macOS — ~/Library/Application Support/control-workflow/state. Для отдельного экземпляра укажи --state-root; установка
 может быть доступна только для чтения. Каталог state создаётся при первой записи.
-Справка и environment доступны без herdr. Исполнители запускаются через herdr. Степень проверки адаптеров указана в compatibility.md.
+Справка и environment доступны без herdr. Исполнители запускаются через hc, Herdr или локально для фонового FreeHand. Степень проверки адаптеров указана в compatibility.md.
 
 | Слой | Файлы | Выбор |
 | --- | --- | --- |
@@ -40,7 +40,13 @@
 положительный таймаут и адаптер из списка herdr-codex, herdr-claude, hc-codex.
 Неизвестный адаптер отклоняется до создания терминала.
 
-runtime.json принимает herdr_executable, herdr_session, hc_executable, hc_session, cwd и worktrees_root.
+runtime.json принимает herdr_executable, herdr_session, hc_executable, hc_session,
+freehand_executable, cwd и worktrees_root. `freehand_executable` — путь команды
+официального Microsoft FreeHand для ручного `open TASK --executor freehand`;
+без него используется `freehand` из PATH. При hc-codex FreeHand получает вкладку hc
+и подключение через hc.attach. Для локального фонового запуска укажите
+`--executor freehand-headless`. Глобальный adapter не меняется.
+Авторизация остаётся во внешнем хранилище FreeHand.
 Для проекта рабочий каталог меняется через project-set --cwd /path.
 Если worktree нет, cwd проекта имеет приоритет над cwd машины; иначе используется
 state. Репозитории, workspace, namespace и layout_pending проектов, а также

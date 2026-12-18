@@ -260,7 +260,7 @@ fn tick(c: &Context, now: DateTime<Utc>) -> Result<Value> {
             );
             v["history"][i]["state"] = json!("starting");
             write(c, &v)?;
-            let result = lifecycle::start(c, &id, false, false, None);
+            let result = lifecycle::start(c, &id, false, false, None, None);
             let task = c.task(&id)?;
             v["history"][i]["run"] = task["active_run"].clone();
             match result {
