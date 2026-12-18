@@ -354,6 +354,8 @@ pub fn execute(c: &Context, name: &str, a: &Value) -> Result<Value> {
             )
         }
         "open" => lifecycle::open(c, a),
+        "restore" => crate::restore::restore(c, a),
+        "_hc-exec" => crate::restore::exec(c, a),
         "_launch" => lifecycle::launch(c, s(a, "run")),
         "plan" => lifecycle::plan(c, a),
         "mcp" => bail!("mcp — отдельный транспорт"),
@@ -907,6 +909,7 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             || (name == "finish" && r["status"] == "launch_failed"),
         "Запуск не выполняется"
     );
+    crate::restore::capture_session(&mut r);
     match name {
         "progress" => {
             let mut f = fs::OpenOptions::new()

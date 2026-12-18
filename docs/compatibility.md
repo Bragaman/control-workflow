@@ -3,7 +3,9 @@
 Экспериментальный выпуск: целевая матрица Linux x86_64/ARM64 и macOS ARM64
 (Apple Silicon) × Codex/Claude Code. macOS Intel исключён из CI и новых поставок.
 Полная поддержка этой матрицы пока не подтверждена. Windows, распределённый
-state, Gemini и native resume не входят в эту сборку.
+state и Gemini не входят в эту сборку. Native resume доступен для hc-codex
+через `restore` при сохранённом worker ID. Проверки с fake Codex не подтверждают
+загрузку реальной истории конкретной версией Codex; см. runtime-layout.md.
 
 Автотесты используют fake herdr и временный Git; они не подтверждают работу
 реального CLI агента. Ранее на Linux пройден no-code цикл с Codex. Полный

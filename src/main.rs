@@ -25,7 +25,7 @@ fn main() {
         }
         let value = core::execute(&context, &name, &values)?;
         println!("{}", serde_json::to_string(&value)?);
-        if (["open", "complete", "git-publish"].contains(&name.as_str())
+        if (["open", "restore", "complete", "git-publish"].contains(&name.as_str())
             && control_workflow::lifecycle::failure(&value))
             || (name == "temp-sweep" && value["status"] == "failed")
             || (name == "_complete-request" && value["status"] == "failed")

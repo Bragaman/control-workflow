@@ -1877,7 +1877,9 @@
     "options": [
       {
         "name": "run",
-        "flags": ["--run"],
+        "flags": [
+          "--run"
+        ],
         "required": true,
         "default": null,
         "choices": null,
@@ -1887,7 +1889,9 @@
       },
       {
         "name": "slot",
-        "flags": ["--slot"],
+        "flags": [
+          "--slot"
+        ],
         "required": false,
         "default": "worker",
         "choices": null,
@@ -2178,5 +2182,85 @@
   {
     "name": "schedule-tick",
     "options": []
+  },
+  {
+    "name": "restore",
+    "options": [
+      {
+        "name": "list",
+        "flags": [
+          "--list"
+        ],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false
+      },
+      {
+        "name": "forget",
+        "flags": [
+          "--forget"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": true,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "ids",
+        "flags": [],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": true,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "fresh",
+        "flags": [
+          "--fresh"
+        ],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false
+      }
+    ]
+  },
+  {
+    "name": "_hc-exec",
+    "options": [
+      {
+        "name": "run",
+        "flags": [
+          "--run"
+        ],
+        "required": true,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
+        "name": "owner",
+        "flags": [
+          "--owner"
+        ],
+        "required": true,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      }
+    ]
   }
 ]

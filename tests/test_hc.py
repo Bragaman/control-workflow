@@ -44,6 +44,7 @@ for line in sys.stdin:
     if method == 'server.status':
         result = status
     elif method == 'terminal.run':
+        assert len(p['name']) <= 32
         with (root / 'spawns').open('a') as f:
             print(p['name'], file=f)
         if fault == 'before-run':
@@ -516,3 +517,426 @@ class CoreTransportTests(unittest.TestCase):
         self.assertEqual(saved['previous_run'], run)
         self.assertEqual(saved['adapter'], 'herdr-codex')
         self.assertEqual(self.cli('run', run)['status'], 'interrupted')
+
+    def restore_record(self, **changes):
+        run = self.wait_run(self.cli('open', 'task1')[0]['run'])
+        run.update(changes)
+        self.save_record(run)
+        return run
+
+    def save_record(self, run):
+        (self.root / 'runs' / run['id'] / 'state.json').write_text(json.dumps(run))
+
+    def reboot(self, run, core='rebooted'):
+        run['worker_identity']['boot_id'] = 'previous-boot'
+        for field in ('identity', 'launch_identity'):
+            if isinstance(run.get('hc_worker', {}).get(field), dict):
+                run['hc_worker'][field]['boot_id'] = 'previous-boot'
+        self.save_record(run)
+        (self.root / 'core').write_text(core)
+
+    def test_restore_list_forget_and_reopen(self):
+        run = self.restore_record()
+        original = (self.root / 'runs' / run['id'] / 'state.json').read_bytes()
+        listed, = self.cli('restore', '--list')
+        self.assertEqual((listed['task'], listed['run'], listed['action']), ('task1', run['id'], 'saved'))
+        self.assertEqual((self.root / 'runs' / run['id'] / 'state.json').read_bytes(), original)
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.cli('restore', '--forget', 'task1')
+        self.assertEqual(self.cli('restore', '--list'), [])
+        self.assertEqual(self.cli('restore'), [])
+        self.cli('open', 'task1')
+        self.assertEqual(len(self.cli('restore', '--list')), 1)
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 1)
+
+    def test_restore_old_open_failure_then_resume_and_repeat(self):
+        run = self.restore_record(agent_session={'agent':'codex', 'kind':'id',
+            'source':'workflow:codex-worker', 'value':'12345678-1234-1234-1234-123456789abc'})
+        self.reboot(run)
+        self.assertEqual(self.cli('open', 'task1', ok=False)[0]['action'], 'error')
+        restored, = self.cli('restore')
+        self.assertEqual((restored['action'], restored['mode'], restored['run']), ('restored', 'resume', run['id']))
+        saved = self.cli('run', run['id'])
+        args = saved['hc_worker_argv']
+        self.assertEqual(args[args.index('codex')+1:args.index('codex')+3], ['--no-daemon', 'resume'])
+        self.assertIn(run['agent_session']['value'], args)
+        self.assertIn('checkpoint.md', args[-1])
+        self.assertEqual((saved['cwd'], saved['worktrees'], saved['status']), (run['cwd'], run['worktrees'], 'running'))
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        self.assertEqual(json.loads((self.root / 'original.json').read_text())['state'], 'live')
+
+    def test_restore_legacy_missing_session_requires_explicit_checkpoint(self):
+        run = self.restore_record()
+        run.pop('restore_open')
+        run.pop('hc_worker')
+        self.reboot(run)
+        restored, = self.cli('restore')
+        self.assertEqual((restored['mode'], restored['legacy']), ('idle', True))
+        self.assertIn('checkpoint', restored['diagnostic'])
+        self.assertEqual(self.cli('restore', 'task1', '--fresh', ok=False)[0]['action'], 'error')
+        terminal_path = self.root / 'rebooted.json'
+        terminal = json.loads(terminal_path.read_text())
+        terminal['state'] = 'finished'
+        terminal_path.write_text(json.dumps(terminal))
+        Path(self.cli('run', run['id'])['hc_worker']['lease']).touch()
+        # The context generation has finished, as its unlocked lease confirms.
+        fresh, = self.cli('restore', 'task1', '--fresh')
+        self.assertEqual(fresh['mode'], 'checkpoint')
+        self.assertNotIn('resume', self.cli('run', run['id'])['hc_worker_argv'])
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.cli('restore', '--fresh', ok=False)
+
+    def test_restore_inactive_statuses_never_start_agents(self):
+        for status in ('blocked', 'review', 'done', 'cancelled'):
+            with self.subTest(status=status):
+                task = 'task-' + status
+                self.create(task)
+                run = self.wait_run(self.cli('open', task)[0]['run'])
+                task_path = self.root / 'tasks' / (task + '.json')
+                t = json.loads(task_path.read_text())
+                t['status'] = status
+                task_path.write_text(json.dumps(t))
+                run['status'] = status
+                run['agent_session'] = {'agent':'codex','kind':'id','source':'workflow:codex-worker',
+                                        'value':'12345678-1234-1234-1234-123456789abc'}
+                self.reboot(run, core=status)
+                result, = self.cli('restore', task, '--fresh')
+                self.assertEqual((result['mode'], result['status']), ('idle', status))
+                saved = self.cli('run', run['id'])
+                self.assertEqual(saved['status'], status)
+                self.assertEqual(saved['hc_worker_argv'][0], '/bin/sh')
+                self.assertNotIn('codex', saved['hc_worker_argv'])
+                self.assertEqual(self.cli('show', 'tasks', task)['status'], status)
+                self.assertEqual(self.cli('restore', task)[0]['action'], 'existing')
+
+    def test_restore_unavailable_and_reused_terminal_are_not_absence(self):
+        run = self.restore_record()
+        record = self.root / 'runs' / run['id'] / 'state.json'
+        original = record.read_bytes()
+        for fault in ('socket-denied', 'socket-timeout'):
+            self.fault.write_text(fault)
+            result, = self.cli('restore', ok=False)
+            self.assertEqual(result['action'], 'error')
+            self.assertIn('hc_', result['error_code'])
+            self.assertEqual(record.read_bytes(), original)
+        self.fault.write_text('')
+        path = self.root / 'original.json'
+        terminal = json.loads(path.read_text())
+        for changes in ({'labels':{}}, {'created_ms':987}, {'argv':['/bin/sh']}):
+            path.write_text(json.dumps({**terminal, **changes}))
+            self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 1)
+
+    def test_restore_core_loss_requires_worker_absence_not_pid(self):
+        import fcntl
+        import os
+        run = self.restore_record()
+        (self.root / 'core').write_text('replacement')
+        # No worker lease file exists: neither a new core nor a live reused PID proves anything.
+        run['worker_pid'] = os.getpid()
+        self.save_record(run)
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        lease = Path(run['hc_worker']['lease'])
+        with lease.open('w') as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        restored, = self.cli('restore')
+        self.assertEqual((restored['action'], restored['mode']), ('restored', 'idle'))
+
+    def test_restore_lost_reply_and_unknown_outcome_do_not_duplicate(self):
+        run = self.restore_record()
+        self.reboot(run)
+        self.fault.write_text('lost-reply')
+        self.assertEqual(self.cli('restore')[0]['action'], 'restored')
+        self.fault.write_text('')
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        # A request without an acknowledgement must remain pending, including after safe repeat.
+        run = self.cli('run', run['id'])
+        self.reboot(run, core='third')
+        self.fault.write_text('before-run')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.fault.write_text('')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 3)
+
+    def test_restore_partial_data_and_transport_failure_retry(self):
+        run = self.restore_record()
+        self.create('broken')
+        task_path = self.root / 'tasks/broken.json'
+        t = json.loads(task_path.read_text())
+        t['active_run'] = 'run-missing'
+        task_path.write_text(json.dumps(t))
+        (self.root / 'tasks/corrupt.json').write_text('{')
+        self.reboot(run)
+        results = {r['task']:r for r in self.cli('restore', ok=False)}
+        self.assertEqual(results['task1']['action'], 'restored')
+        self.assertEqual(results['broken']['action'], 'error')
+        self.assertEqual(results['corrupt']['action'], 'error')
+        self.assertEqual(self.cli('restore', 'task1')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_worker_exec_captures_session_and_holds_lease(self):
+        import fcntl
+        run = self.restore_record()
+        codex = self.root / 'bin/codex'
+        # Exercise the actual wrapper and worker signal without any model request.
+        codex.write_text('#!/bin/sh\nexport CODEX_THREAD_ID=12345678-1234-1234-1234-123456789abc\n'
+                         'exec "$WORKFLOW_TEST_BIN" progress --run "$CONTROL_WORKFLOW_RUN_ID" --text checkpoint\n')
+        codex.chmod(0o755)
+        env = {**self.env, 'WORKFLOW_TEST_BIN':str(fixture.BINARY)}
+        result = subprocess.run(run['launch_argv'], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        saved = self.cli('run', run['id'])
+        self.assertEqual(saved['agent_session']['source'], 'workflow:codex-worker')
+        self.assertEqual(saved['agent_session']['value'], '12345678-1234-1234-1234-123456789abc')
+        self.assertIsInstance(saved['hc_worker']['identity'], dict)
+        with Path(saved['hc_worker']['lease']).open('r+') as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # A foreign controller's thread ID must not replace the saved worker thread.
+        env['CODEX_THREAD_ID'] = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        self.cli('progress', '--run', run['id'], '--text', 'controller', env=env)
+        self.assertEqual(self.cli('run', run['id'])['agent_session'], saved['agent_session'])
+        # The one-shot wrapper cannot start the same generation twice.
+        result = subprocess.run(run['launch_argv'], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+
+    def test_restore_resume_failure_has_explicit_fallback(self):
+        run = self.restore_record(agent_session={'agent':'codex','kind':'id',
+            'source':'workflow:codex-worker','value':'12345678-1234-1234-1234-123456789abc'})
+        self.reboot(run)
+        self.cli('restore')
+        path = self.root / 'rebooted.json'
+        terminal = json.loads(path.read_text())
+        terminal.update(state='finished', exit_code=1)
+        path.write_text(json.dumps(terminal))
+        result, = self.cli('restore', ok=False)
+        self.assertIn('--fresh', result['error'])
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        Path(self.cli('run', run['id'])['hc_worker']['lease']).touch()
+        self.assertEqual(self.cli('restore', 'task1', '--fresh')[0]['mode'], 'checkpoint')
+
+    def test_restore_concurrent_and_desktop_failure_retry(self):
+        run = self.restore_record()
+        self.reboot(run)
+        self.fault.write_text('doc-unavailable')
+        procs = [subprocess.Popen([str(fixture.BINARY),'restore'],env=self.env,
+                                 stdout=subprocess.PIPE,text=True) for _ in range(2)]
+        results = [json.loads(p.communicate(timeout=10)[0])[0] for p in procs]
+        self.assertEqual({r['action'] for r in results}, {'existing','restored'})
+        self.assertTrue(all('desktop_layout_error' in r['hc'] for r in results))
+        self.fault.write_text('')
+        self.assertNotIn('desktop_layout_error', self.cli('restore')[0]['hc'])
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_restore_repairs_only_its_original_desktop_root(self):
+        run = self.restore_record()
+        document = self.desktop()
+        foreign = {'id':'foreign-tab','name':'Foreign','root':{'type':'block','content':{'terminal':'foreign'}}}
+        document['value']['spaces'][0]['tabs'].append(foreign)
+        # Persisted layout is copied independently of terminal process lifetime.
+        self.reboot(run)
+        (self.root / 'rebooted-desktop.json').write_text(json.dumps(document))
+        (self.root / 'rebooted.json').write_text(json.dumps({'address':'t1','name':'foreign',
+            'state':'live','created_ms':1,'argv':['sleep','600'],'labels':{}}))
+        restored, = self.cli('restore')
+        self.assertEqual(restored['hc']['address'], 't2')
+        doc = json.loads((self.root / 'rebooted-desktop.json').read_text())
+        own, other = doc['value']['spaces'][0]['tabs']
+        self.assertEqual(other, foreign)
+        self.assertEqual(own['root']['children'][0]['content']['terminal'], 't2')
+        self.assertEqual(json.loads((self.root / 'rebooted.json').read_text())['name'], 'foreign')
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_restore_mcp_reports_partial_failure(self):
+        run = self.restore_record()
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        listed, failed = client.call('restore', {'list':True})
+        self.assertFalse(failed)
+        self.assertEqual(listed[0]['run'], run['id'])
+        self.fault.write_text('socket-timeout')
+        result, failed = client.call('restore', {})
+        self.assertTrue(failed)
+        self.assertEqual(result[0]['error_code'], 'hc_unavailable')
+
+    def test_actual_worker_lease_prevents_second_worker_after_core_loss(self):
+        import fcntl
+        import time
+        run = self.restore_record()
+        ready = self.root / 'worker-ready'
+        codex = self.root / 'bin/codex'
+        codex.write_text('#!/usr/bin/env python3\nimport os,signal\nfrom pathlib import Path\n'
+                         'Path(os.environ["WORKFLOW_TEST_READY"]).touch()\nsignal.pause()\n')
+        codex.chmod(0o755)
+        proc = subprocess.Popen(run['launch_argv'], env={**self.env,'WORKFLOW_TEST_READY':str(ready)},
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 5
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(ready.exists())
+            with Path(run['hc_worker']['lease']).open('r+') as lease:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.root / 'core').write_text('lost-core')
+            self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+            self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 1)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=10)
+        self.assertEqual(self.cli('restore')[0]['mode'], 'idle')
+
+    def test_fresh_drops_previous_session_until_new_worker_confirms(self):
+        old = '12345678-1234-1234-1234-123456789abc'
+        new = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        run = self.restore_record(agent_session={'agent':'codex','kind':'id',
+            'source':'workflow:codex-worker','value':old})
+        self.reboot(run)
+        self.assertEqual(self.cli('restore', 'task1', '--fresh')[0]['mode'], 'checkpoint')
+        saved = self.cli('run', run['id'])
+        self.assertIsNone(saved['agent_session'])
+        # A real new process which exits before its first signal cannot restore the old ID.
+        codex = self.root / 'bin/codex'
+        codex.write_text('#!/bin/sh\nexit 0\n')
+        codex.chmod(0o755)
+        result = subprocess.run(saved['launch_argv'],env=self.env,capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.root / 'core').write_text('after-fresh')
+        self.assertEqual(self.cli('restore')[0]['mode'], 'idle')
+        self.assertIsNone(self.cli('run', run['id'])['agent_session'])
+        # Confirm a second fresh conversation and resume only its new captured ID.
+        path = self.root / 'after-fresh.json'
+        terminal = json.loads(path.read_text());terminal['state'] = 'finished'
+        path.write_text(json.dumps(terminal))
+        Path(self.cli('run', run['id'])['hc_worker']['lease']).touch()
+        self.cli('restore', 'task1', '--fresh')
+        saved = self.cli('run', run['id'])
+        codex.write_text('#!/bin/sh\nexport CODEX_THREAD_ID=' + new + '\n'
+                         'exec "$WORKFLOW_TEST_BIN" progress --run "$CONTROL_WORKFLOW_RUN_ID" --text checkpoint\n')
+        result = subprocess.run(saved['launch_argv'],env={**self.env,'WORKFLOW_TEST_BIN':str(fixture.BINARY)},
+                                capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        (self.root / 'core').write_text('new-session-core')
+        self.assertEqual(self.cli('restore')[0]['mode'], 'resume')
+        saved = self.cli('run', run['id'])
+        self.assertEqual(saved['agent_session']['value'], new)
+        self.assertIn(new, saved['hc_worker_argv'])
+        self.assertNotIn(old, saved['hc_worker_argv'])
+
+    def test_new_generation_without_identity_never_uses_old_launcher_boot(self):
+        run = self.restore_record(agent_session={'agent':'codex','kind':'id',
+            'source':'workflow:codex-worker','value':'12345678-1234-1234-1234-123456789abc'})
+        self.reboot(run)
+        self.fault.write_text('before-run')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        saved = self.cli('run', run['id'])
+        self.assertTrue(saved['restore_pending'])
+        self.assertIsNone(saved['hc_worker']['identity'])
+        self.assertNotEqual(saved['hc_worker']['launch_identity']['boot_id'], saved['worker_identity']['boot_id'])
+        (self.root / 'core').write_text('lost-during-restore')
+        self.fault.write_text('')
+        # New core plus an old original launcher boot cannot prove the latest request absent.
+        result, = self.cli('restore', ok=False)
+        self.assertIn('не доказано', result['error'])
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        # Legacy/incomplete generation with no launch identity remains unknown too.
+        saved['hc_worker'].pop('launch_identity')
+        self.save_record(saved)
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_idle_unknown_start_has_its_own_generation_and_safe_repeat(self):
+        run = self.restore_record()
+        Path(run['hc_worker']['lease']).touch()
+        old_lease = run['hc_worker']['lease']
+        self.reboot(run)
+        self.fault.write_text('disconnected')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        pending = self.cli('run', run['id'])
+        self.assertEqual(pending['restore_mode'], 'idle')
+        self.assertTrue(pending['restore_pending'])
+        self.assertNotEqual(pending['hc_worker']['lease'], old_lease)
+        self.assertNotEqual(pending['hc_worker']['launch_identity']['boot_id'], pending['worker_identity']['boot_id'])
+        (self.root / 'core').write_text('another-core')
+        self.fault.write_text('')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        # Recovering access to the first peer reconciles the one original context terminal.
+        (self.root / 'core').write_text('rebooted')
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_idle_wrapper_preserves_blocked_status_and_tracks_live_shell(self):
+        import fcntl
+        import time
+        run = self.restore_record(status='blocked')
+        task_path = self.root / 'tasks/task1.json'
+        task = json.loads(task_path.read_text());task['status'] = 'blocked'
+        task_path.write_text(json.dumps(task))
+        self.reboot(run)
+        self.assertEqual(self.cli('restore')[0]['mode'], 'idle')
+        saved = self.cli('run', run['id'])
+        old_thread = '12345678-1234-1234-1234-123456789abc'
+        proc = subprocess.Popen(saved['launch_argv'],env={**self.env,'CODEX_THREAD_ID':old_thread,'HERDR_ENV':'1','HERDR_PANE_ID':'foreign-pane'},
+                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
+        try:
+            lease_path = Path(saved['hc_worker']['lease'])
+            deadline = time.monotonic() + 5
+            while not lease_path.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(lease_path.exists())
+            with lease_path.open('r+') as lease:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (self.root / 'core').write_text('context-core-lost')
+            self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+            self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+        finally:
+            out, err = proc.communicate('printf "%s\\n" "${CODEX_THREAD_ID-unset}" "${HERDR_ENV-unset}" "${HERDR_PANE_ID-unset}"\nexit\n',timeout=10)
+        self.assertEqual(proc.returncode, 0, out + err)
+        self.assertGreaterEqual(out.count('unset'), 3)
+        self.assertNotIn('foreign-pane', out)
+        self.assertNotIn(old_thread, out)
+        self.assertEqual(self.cli('restore')[0]['mode'], 'idle')
+        self.assertEqual(self.cli('run', run['id'])['status'], 'blocked')
+        self.assertEqual(self.cli('show', 'tasks', 'task1')['status'], 'blocked')
+        # A context wrapper selected before cleanup cannot start after cleanup closes it.
+        closed = self.cli('run', run['id'])
+        closed['status'] = 'cancelled'
+        closed['cleanup'] = {'status':'closed'}
+        self.save_record(closed)
+        task['status'] = 'cancelled'
+        task_path.write_text(json.dumps(task))
+        result = subprocess.run(closed['launch_argv'],env=self.env,input='',capture_output=True,text=True,timeout=10)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(Path(closed['hc_worker']['lease']).exists())
+
+    def test_confirmed_reboot_retries_unacknowledged_intent_on_same_core(self):
+        self.fault.write_text('before-run')
+        run = self.wait_run(self.cli('start', 'task1')['run'], 'launch_failed')
+        self.fault.write_text('')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.reboot(run, core='original')
+        restored, = self.cli('restore')
+        self.assertEqual((restored['action'], restored['mode']), ('restored', 'idle'))
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 2)
+
+    def test_confirmed_reboot_retries_pending_restore_on_same_core(self):
+        run = self.restore_record()
+        self.reboot(run)
+        self.fault.write_text('before-run')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        pending = self.cli('run', run['id'])
+        self.assertTrue(pending['restore_pending'])
+        self.assertIsNone(pending['hc_created_ms'])
+        self.fault.write_text('')
+        self.assertEqual(self.cli('restore', ok=False)[0]['action'], 'error')
+        self.reboot(pending, core='rebooted')
+        self.assertEqual(self.cli('restore')[0]['action'], 'restored')
+        self.assertEqual(self.cli('restore')[0]['action'], 'existing')
+        self.assertEqual(len((self.root / 'spawns').read_text().splitlines()), 3)

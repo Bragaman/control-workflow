@@ -516,7 +516,7 @@ pub fn capabilities(adapter: &str) -> Value {
     } else if adapter == crate::freehand::ADAPTER {
         json!({"interactive_start":false,"headless_start":true,"assignment_confirmation":false,"resume_by_id":false,"session_id_capture":false,"turn_events":false,"platforms_tested":["linux"],"experimental":true})
     } else if adapter == crate::hc::ADAPTER {
-        json!({"interactive_start":true,"assignment_confirmation":true,"resume_by_id":false,"session_id_capture":false,"turn_events":true,"platforms_tested":["linux"]})
+        json!({"interactive_start":true,"assignment_confirmation":true,"resume_by_id":true,"session_id_capture":true,"turn_events":true,"platforms_tested":["linux"]})
     } else if adapter == "herdr-claude" {
         json!({"interactive_start":true,"assignment_confirmation":true,"resume_by_id":false,"session_id_capture":false,"turn_events":false,"platforms_tested":[],"experimental":true})
     } else {

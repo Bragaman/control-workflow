@@ -958,6 +958,14 @@ fn open_one(
         .as_str()
         .map(|id| c.read(&c.run_file(id)?))
         .transpose()?;
+    if let Some(r) = &mut r
+        && r["adapter"] == hc::ADAPTER
+        && r["restore_open"] == false
+        && !["closed", "no_tab"].contains(&s(&r["cleanup"], "status"))
+    {
+        r["restore_open"] = json!(true);
+        c.update(r, &mut t)?;
+    }
     if ["done", "cancelled", "review"].contains(&s(&t, "status")) {
         ensure!(
             requested.is_none() && executor.is_none(),

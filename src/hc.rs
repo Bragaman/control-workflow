@@ -260,8 +260,18 @@ pub fn terminal(c: &Context, r: &Value) -> Result<Option<Value>> {
     Connection::open(c, r)?.terminal(r)
 }
 
+pub(crate) fn terminal_record(c: &Context, r: &Value, after_reboot: bool) -> Result<Option<Value>> {
+    Connection::open(c, r)?.terminal_record(r, after_reboot)
+}
+
 impl Connection {
     fn terminal(&mut self, r: &Value) -> Result<Option<Value>> {
+        Ok(self
+            .terminal_record(r, false)?
+            .filter(|v| v["state"] == "live"))
+    }
+
+    fn terminal_record(&mut self, r: &Value, after_reboot: bool) -> Result<Option<Value>> {
         if r["agent_start_intent"] != true {
             ensure!(r["pane"].is_null(), "Нет намерения запуска hc");
             return Ok(None);
@@ -273,7 +283,9 @@ impl Connection {
             "Нет адреса запуска hc"
         );
         let reply = self.request("terminal.get", json!({"terminal":selector}))?;
-        if reply["error"]["data"]["kind"] == "not_found" && r["hc_created_ms"].is_u64() {
+        if reply["error"]["data"]["kind"] == "not_found"
+            && (r["hc_created_ms"].is_u64() || after_reboot)
+        {
             return Ok(None);
         }
         ensure!(
@@ -296,8 +308,7 @@ impl Connection {
             "Идентичность терминала hc не совпадает с записью запуска"
         );
         match v["state"].as_str() {
-            Some("finished") => Ok(None),
-            Some("live") => Ok(Some(v.clone())),
+            Some("finished" | "live") => Ok(Some(v.clone())),
             _ => bail!("Неизвестное состояние терминала hc"),
         }
     }
@@ -358,6 +369,30 @@ fn tree_has_terminal(node: &Value, address: &Value) -> bool {
 fn place_in_desktop(document: &mut Value, r: &Value) -> Result<bool> {
     if document.is_null() {
         *document = json!({"spaces":[]});
+    }
+    // A persisted Desktop document may still contain our old pane after the
+    // core changed. Replace only the exact root Workflow originally inserted.
+    if r["restore_previous"].is_object() {
+        let mut old = r.clone();
+        old["pane"] = r["restore_previous"]["pane"].clone();
+        if let Some(spaces) = document["spaces"].as_array_mut() {
+            for space in spaces {
+                if space["id"] != r["workspace"] {
+                    continue;
+                }
+                if let Some(tabs) = space["tabs"].as_array_mut() {
+                    for tab in tabs {
+                        if tab["id"] == r["tab"]
+                            && tab["root"] == desktop_tab_root(&old)
+                            && tab["root"] != desktop_tab_root(r)
+                        {
+                            tab["root"] = desktop_tab_root(r);
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
     }
     let spaces = document
         .get_mut("spaces")
@@ -566,33 +601,51 @@ pub fn launch(c: &Context, id: &str, cwd: &Path, t: &mut Value, r: &mut Value) -
         argv.extend(crate::freehand::argv(c, r, t, cwd, &assignment)?);
     } else {
         argv.push("codex".into());
+        argv.push("--no-daemon".into());
         argv.extend(external::agent_args(c, r, t, cwd, &assignment));
     }
     r["cwd"] = json!(cwd);
+    if r["adapter"] == ADAPTER {
+        argv = crate::restore::prepare_worker(c, r, argv)?;
+        r["restore_open"] = json!(true);
+    }
     r["launch_argv"] = json!(argv);
     r["agent_start_intent"] = json!(true);
-    r["hc_owner"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    if r["hc_owner"].is_null() {
+        r["hc_owner"] = json!(uuid::Uuid::new_v4().simple().to_string());
+    }
     r["hc_name"] = json!(format!("cp-{}", id.trim_start_matches("run-")));
     set_layout(r, t);
     c.update(r, t)?;
-    let started = conn.call("terminal.run",json!({"argv":argv,"name":r["hc_name"],"cwd":r["cwd"],"keep":true,"no_parent":true,
-        "labels":{"herdr.space":r["workspace"],"herdr.tab":r["tab"],"workflow.run":r["id"],"workflow.owner":r["hc_owner"]}}));
-    // On lost acknowledgement reconnect to the same verified core and look up
-    // the journalled name. Never submit terminal.run again for this intent.
-    if let Err(e) = started {
-        r["startup_error"] = json!(e.to_string());
-        c.update(r, t)?;
-        conn = Connection::open(c, r)?;
-    }
-    let v = conn
-        .terminal(r)?
-        .ok_or_else(|| anyhow!("Исполнитель hc завершился при старте"))?;
-    confirm(r, &v)?;
-    conn.name_desktop_tab(r, &v);
+    submit(c, &mut conn, t, r)?;
     r["agent_start_completed"] = json!(true);
     r["status"] = json!("running");
     c.update(r, t)?;
     Ok(json!({"run":id,"status":"running"}))
+}
+
+fn submit(c: &Context, conn: &mut Connection, t: &mut Value, r: &mut Value) -> Result<()> {
+    let started = conn.call("terminal.run",json!({"argv":r["launch_argv"],"name":r["hc_name"],"cwd":r["cwd"],"keep":r["adapter"] != ADAPTER,"no_parent":true,
+        "labels":{"herdr.space":r["workspace"],"herdr.tab":r["tab"],"workflow.run":r["id"],"workflow.owner":r["hc_owner"]}}));
+    if let Err(e) = started {
+        r["startup_error"] = json!(e.to_string());
+        c.update(r, t)?;
+        *conn = Connection::open(c, r)?;
+    }
+    let v = conn
+        .terminal(r)?
+        .ok_or_else(|| anyhow!("Терминал hc завершился при старте"))?;
+    confirm(r, &v)?;
+    conn.name_desktop_tab(r, &v);
+    Ok(())
+}
+
+/// The restore intent must already be durable before submitting the mutation.
+pub(crate) fn restore_terminal(c: &Context, t: &mut Value, r: &mut Value) -> Result<()> {
+    let mut conn = Connection::open(c, r)?;
+    submit(c, &mut conn, t, r)?;
+    r["restore_pending"] = json!(false);
+    c.update(r, t)
 }
 
 pub fn client(c: &Context, r: &Value, v: Option<&Value>) -> Value {
