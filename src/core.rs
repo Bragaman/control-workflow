@@ -102,6 +102,23 @@ fn task_response(t: Value, compact: bool) -> Value {
     v["details"] = json!(format!("show tasks {}", s(&t, "id")));
     v
 }
+fn result_state(report: &str) -> Option<String> {
+    let (heading, body) = report.trim_start().split_once('\n')?;
+    if heading.trim_end() != "## Состояние результата" {
+        return None;
+    }
+    let section = body
+        .lines()
+        .take_while(|line| {
+            let line = line.trim_start();
+            let rest = line.trim_start_matches('#');
+            let level = line.len() - rest.len();
+            !(1..=6).contains(&level) || !rest.starts_with([' ', '\t'])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!section.trim().is_empty()).then(|| section.trim().to_owned())
+}
 pub(crate) fn result_summary(c: &Context, r: &Value) -> Result<Value> {
     let dir = c.run_file(s(r, "id"))?.parent().unwrap().to_path_buf();
     let task = c.task(s(r, "task"))?;
@@ -118,15 +135,9 @@ pub(crate) fn result_summary(c: &Context, r: &Value) -> Result<Value> {
         summary["development_result"] = json!(result);
         // A worker's statement at submission time, never authoritative review or Git state.
         if let Ok(contents) = fs::read_to_string(&result)
-            && let Some((heading, body)) = contents.trim_start().split_once('\n')
-            && heading.trim_end() == "## Состояние результата"
+            && let Some(section) = result_state(&contents)
         {
-            let section = body
-                .lines()
-                .take_while(|line| !line.starts_with("# ") && !line.starts_with("## "))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let mut chars = section.trim().chars();
+            let mut chars = section.chars();
             summary["reported_at_submission"] =
                 json!(chars.by_ref().take(4000).collect::<String>());
             summary["reported_at_submission_truncated"] = json!(chars.next().is_some());
@@ -552,11 +563,30 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 rows.retain(|t| {
                     (a["project"].is_null() || t["project"] == a["project"])
                         && (a["status"].is_null() || t["status"] == a["status"])
-                        && (a["all"] == true || !["done", "cancelled"].contains(&s(t, "status")))
+                });
+                for t in &mut rows {
+                    crate::completion_notice::attach(c, t);
+                }
+                rows.retain(|t| {
+                    a["all"] == true
+                        || !["done", "cancelled"].contains(&s(t, "status"))
+                        || !t["completion_problem"].is_null()
                 });
                 Ok(Value::Array(
                     rows.iter()
-                        .map(|t| subset(t, &["id", "project", "title", "status", "active_run"]))
+                        .map(|t| {
+                            subset(
+                                t,
+                                &[
+                                    "id",
+                                    "project",
+                                    "title",
+                                    "status",
+                                    "active_run",
+                                    "completion_problem",
+                                ],
+                            )
+                        })
                         .collect::<Vec<_>>(),
                 ))
             } else {
@@ -567,7 +597,13 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 ))
             }
         }
-        "show" => c.read(&c.path(s(a, "kind"), id)?),
+        "show" => {
+            let mut value = c.read(&c.path(s(a, "kind"), id)?)?;
+            if a["kind"] == "tasks" {
+                crate::completion_notice::attach(c, &mut value);
+            }
+            Ok(value)
+        }
         "run" => {
             let mut r = c.read(&c.run_file(id)?)?;
             if crate::freehand::enabled(&r) {
@@ -585,6 +621,13 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 r = c.read(&c.run_file(id)?)?;
                 lifecycle::reconcile_launcher(c, &mut r)?;
             }
+            let mut task = c.task(s(&r, "task"))?;
+            if task["active_run"] == r["id"] {
+                crate::completion_notice::attach(c, &mut task);
+                if !task["completion_problem"].is_null() {
+                    r["completion_problem"] = task["completion_problem"].clone();
+                }
+            }
             if !r["git_completion"].is_null() && a["compact"] != true {
                 r["git_publication_current"] =
                     json!(crate::git::publication_current(&r).unwrap_or(false));
@@ -593,6 +636,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
             if f.exists() {
                 let req = c.read(&f)?;
                 r["completion_process_alive"] = json!(external::request_alive(&req));
+                r["completion_process_status"] = json!(external::request_state(&req).as_str());
                 r["completion_request"] = req;
             }
             if crate::hc::enabled(&r) {
@@ -639,6 +683,8 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                         "launcher_diagnostic",
                         "seconds_since_update",
                         "completion_process_alive",
+                        "completion_process_status",
+                        "completion_problem",
                         "error",
                         "note",
                     ],
@@ -812,6 +858,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 .collect::<Result<Vec<Value>>>()?
                 .into_iter()
                 .filter(|v| v["acknowledged"].is_null() || v["acknowledged"] == false)
+                .filter(|v| v["kind"] != "completion_failure" || v["active"] == true)
                 .collect::<Vec<_>>(),
         )),
         "notice-ack" => {
@@ -956,7 +1003,10 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             review::guard_prior_verdicts(c, &r)?;
             let source = Path::new(s(a, "report"));
             let report = fs::read_to_string(source)?;
-            ensure!(!report.trim().is_empty(), "Отчёт не может быть пустым");
+            ensure!(
+                result_state(&report).is_some(),
+                "Отчёт должен начинаться разделом «## Состояние результата» с непустым содержимым до следующего раздела. Исправьте --report и повторите finish; предыдущий результат сохранён"
+            );
             let result_file = dir.join("result.md");
             let report = relocate(&report, source, &result_file)?;
             store::atomic(&result_file, report.as_bytes())?;

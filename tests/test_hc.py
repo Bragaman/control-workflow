@@ -278,7 +278,7 @@ class CoreTransportTests(unittest.TestCase):
         self.fault.write_text('doc-unavailable')
         run = self.wait_run(self.cli('start', 'task1')['run'])
         report = self.root / 'report.md'
-        report.write_text('Результат')
+        report.write_text('## Состояние результата\n\nРезультат')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         self.cli('task-set', 'task1', '--title', 'Новое название')
         self.fault.write_text('')
@@ -317,9 +317,16 @@ class CoreTransportTests(unittest.TestCase):
     def test_desktop_cleanup_retries_without_closing_a_reused_terminal(self):
         self.wait_run(self.cli('start', 'task1')['run'])
         self.fault.write_text('doc-unavailable')
-        closed = self.cli('complete', 'task1', '--status', 'cancelled')['cleanup']
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        result, failed = client.call('complete', {'id':'task1', 'status':'cancelled'})
+        self.assertTrue(failed, result)
+        closed = result['cleanup']
         self.assertEqual(closed['status'], 'closed')
         self.assertIn('doc.get', closed['desktop_layout_error'])
+        problem = self.cli('tasks')[0]['completion_problem']
+        self.assertIn('desktop_layout', problem['error'])
+        self.assertEqual(problem['stages']['cleanup'], 'closed')
         self.assertEqual(len(self.desktop()['value']['spaces']), 1)
         path = self.root / 'original.json'
         replacement = {**json.loads(path.read_text()), 'name':'foreign', 'state':'live', 'labels':{}}
@@ -330,6 +337,8 @@ class CoreTransportTests(unittest.TestCase):
         self.assertIsNone(closed['desktop_layout_error'])
         self.assertEqual(self.desktop()['value']['spaces'], [])
         self.assertEqual(json.loads(path.read_text()), replacement)
+        self.assertEqual(self.cli('tasks'), [])
+        self.assertFalse(any(n.get('kind') == 'completion_failure' for n in self.cli('notifications')))
 
     def test_existing_hc_record_keeps_its_old_labels(self):
         run = self.wait_run(self.cli('start', 'task1')['run'])
@@ -415,7 +424,7 @@ class CoreTransportTests(unittest.TestCase):
         run = self.cli('open', 'task1')[0]['run']
         self.wait_run(run)
         report = self.root / 'report.md'
-        report.write_text('Проверка доступа')
+        report.write_text('## Состояние результата\n\nПроверка доступа')
         self.cli('finish', '--run', run, '--report', str(report))
         self.fault.write_text('socket-denied')
         result = self.cli('open', 'task1')[0]

@@ -37,7 +37,7 @@ class TempSlotTests(unittest.TestCase):
         (worker / 'link').symlink_to(other, target_is_directory=True)
         self.rejected('temp-exec', '--run', run['id'], '--slot', '../bad', '--', 'true')
         report = self.root / 'report.md'
-        report.write_text('Verified')
+        report.write_text('## Состояние результата\n\nVerified')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         result = self.cli('complete', 'one')
         self.assertEqual(result['temporary_cleanup']['status'], 'completed')
@@ -54,6 +54,9 @@ class TempSlotTests(unittest.TestCase):
         (base / 'keep').write_text('unowned')
         result = self.rejected('complete', 'one', '--status', 'cancelled')
         self.assertEqual(result['temporary_cleanup']['status'], 'failed')
+        problem = self.cli('show', 'tasks', 'one')['completion_problem']
+        self.assertEqual(problem['stages']['temporary_cleanup'], 'failed')
+        self.assertIn('temporary_cleanup', problem['error'])
         self.assertEqual((base / 'keep').read_text(), 'unowned')
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS refuses active leases instead of killing descendants')

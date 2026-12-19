@@ -95,9 +95,9 @@ class TaskHandoffTests(unittest.TestCase):
         run = self.start()
         directory = self.root / "runs" / run["id"]
         report = self.root / "submission.md"
-        report.write_text("Legacy report without a stage section")
+        report.write_text("## Состояние результата\nPlan ready")
         self.cli("finish", "--run", run["id"], "--report", str(report))
-        self.assertNotIn("reported_at_submission", self.cli("run", run["id"])["result_summary"])
+        self.assertEqual(self.cli("run", run["id"])["result_summary"]["reported_at_submission"], "Plan ready")
         entry = self.cli("review-read", "--run", run["id"])
         self.assertEqual(entry["task"]["expected_result"], "Plan only")
         self.assertIn(str(directory / "plan.initial.md"), entry["files"])

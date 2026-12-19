@@ -116,7 +116,7 @@ print((Path(os.environ['CARGO_TARGET_DIR']) / 'cache-entry').read_text())
         self.assertTrue((scratch / 'scratch-entry').exists())
         ledger.write_text(original)
         report = self.root / 'report.md'
-        report.write_text('Verified')
+        report.write_text('## Состояние результата\n\nVerified')
         self.cli('finish', '--run', latest['id'], '--report', str(report))
         # The legacy test adapter lists only the initial pane. Model its
         # restart tab as already closed when the review is accepted.
@@ -567,7 +567,7 @@ with socket.socket(socket.AF_UNIX) as service:
         self.cli('project-set', 'demo', '--description', 'kept')
         self.assertEqual(self.cli('show', 'projects', 'demo')['future'], p['future'])
         report = self.root / 'report.md'
-        report.write_text('Проверено [данные](data.txt).')
+        report.write_text('## Состояние результата\n\nПроверено [данные](data.txt).')
         self.cli('finish', '--run', r['id'], '--report', str(report))
         attempt = self.cli('review-request', '--run', r['id'])
         snap = json.loads(Path(attempt['snapshot']).read_text())
@@ -583,7 +583,7 @@ with socket.socket(socket.AF_UNIX) as service:
 
     def test_feedback_reservation_repairs_interrupted_paired_writes(self):
         r = self.run_ready()
-        report = self.root / 'report.md'; report.write_text('Checked')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nChecked')
         self.cli('finish', '--run', r['id'], '--report', str(report))
         a = self.cli('review-request', '--run', r['id'])
         self.cli('review-claim', '--run', r['id'], '--id', a['id'], '--actor', 'tester')
@@ -614,7 +614,7 @@ with socket.socket(socket.AF_UNIX) as service:
 
     def test_mutable_review_request_matches_cli_and_warm_mcp(self):
         run = self.run_ready('--agent-review-policy', 'manual')
-        report = self.root / 'report.md'; report.write_text('Saved result')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nSaved result')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         directory = self.state / 'runs' / run['id']
         before = (directory / 'state.json').read_bytes()
@@ -639,7 +639,7 @@ with socket.socket(socket.AF_UNIX) as service:
 
     def test_mutable_auto_finish_via_mcp_preserves_result(self):
         run = self.run_ready('--agent-review-policy', 'auto')
-        report = self.root / 'report.md'; report.write_text('Saved result')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nSaved result')
         directory = self.state / 'runs' / run['id']
         client = Client(Path(BINARY).resolve(), self.args, self.env)
         self.addCleanup(client.close)
@@ -648,7 +648,7 @@ with socket.socket(socket.AF_UNIX) as service:
         self.assertTrue(failed, response)
         self.assertIn(str(directory / 'state.json'), response['error'])
         self.assertEqual(self.cli('run', run['id'])['status'], 'running')
-        self.assertEqual((directory / 'result.md').read_text(), 'Saved result')
+        self.assertEqual((directory / 'result.md').read_text(), '## Состояние результата\n\nSaved result')
         self.assertFalse((directory / 'agent-review.json').exists())
 
     def test_halfway_snapshot_can_cross_cli_and_mcp(self):
@@ -657,7 +657,7 @@ with socket.socket(socket.AF_UNIX) as service:
         project = json.loads(project_file.read_text())
         project['future_ratio'] = [1461205785224690.2, -1250201187231379.2, 11949781134863.562]
         project_file.write_text(json.dumps(project))
-        report = self.root / 'report.md'; report.write_text('Checked')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nChecked')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         attempt = self.cli('review-request', '--run', run['id'])
         self.cli('review-read', '--run', run['id'], '--id', attempt['id'], '--section', 'manifest')
@@ -679,10 +679,7 @@ with socket.socket(socket.AF_UNIX) as service:
         report = self.root / 'reports/report.md'; report.parent.mkdir()
         target = report.parent / 'attachments/result:2026.txt'
         target.parent.mkdir(); target.write_text('evidence')
-        report.write_text('[данные](attachments/result:2026.txt?download=1#part)\n'
-                          '[reference]: <attachments/result:2026.txt>\n'
-                          '[web](https://example.test/a:b) [mail](mailto:person@example.test)\n'
-                          '`[code](attachments/result:2026.txt)`\n')
+        report.write_text('## Состояние результата\n\n[данные](attachments/result:2026.txt?download=1#part)\n[reference]: <attachments/result:2026.txt>\n[web](https://example.test/a:b) [mail](mailto:person@example.test)\n`[code](attachments/result:2026.txt)`\n')
         native = self.cli('memory-add', '--project', 'demo', '--title', 'Links', '--file', str(report))
         link = Path(native['file']).read_text().split('](')[1].split(')')[0]
         self.assertEqual((Path(native['file']).parent / unquote(urlsplit(link).path)).resolve(), target)
@@ -718,7 +715,7 @@ with socket.socket(socket.AF_UNIX) as service:
         project_file = self.state / 'projects/demo.json'
         project = json.loads(project_file.read_text()); project['future_floats'] = values
         project_file.write_text(json.dumps(project))
-        report = self.root / 'report.md'; report.write_text('Checked')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nChecked')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         attempt = self.cli('review-request', '--run', run['id'])
         snapshot = json.loads(Path(attempt['snapshot']).read_text())
@@ -731,7 +728,7 @@ with socket.socket(socket.AF_UNIX) as service:
         project_file = self.state / 'projects/demo.json'
         text = project_file.read_text().rstrip()
         project_file.write_text(text[:-1] + ', "future_integer_zero": -0, "future_float_zero": -0.0}')
-        report = self.root / 'report.md'; report.write_text('Checked')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nChecked')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         client = Client(Path(BINARY).resolve(), self.args, self.env)
         self.addCleanup(client.close)
@@ -759,7 +756,7 @@ with socket.socket(socket.AF_UNIX) as service:
         current = self.cli('show', 'projects', 'demo')
         self.assertTrue(math.isnan(current['future_values'][2]))
         self.assertEqual(current['future_integer'], 123456789012345678901234567890)
-        report = self.root / 'report.md'; report.write_text('Checked')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nChecked')
         self.cli('finish', '--run', run['id'], '--report', str(report))
         attempt = self.cli('review-request', '--run', run['id'])
         self.cli('review-read', '--run', run['id'], '--id', attempt['id'], '--section', 'manifest')

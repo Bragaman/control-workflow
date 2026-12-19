@@ -1,6 +1,7 @@
 //! Shared native workflow core. CLI and MCP use the same validated commands.
 pub mod args;
 pub mod casefold;
+mod completion_notice;
 pub mod config;
 pub mod core;
 pub mod external;

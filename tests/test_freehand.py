@@ -31,7 +31,7 @@ if mode in ('finish', 'block'):
     command = shlex.split(assignment.read_text().split('Команда панели (из любого cwd): ', 1)[1].strip())
     if mode == 'finish':
         report = assignment.with_name('worker-report.md')
-        report.write_text('Результат headless исполнителя')
+        report.write_text('## Состояние результата\\n\\nРезультат headless исполнителя')
         command += ['finish', '--run', run['id'], '--report', str(report)]
     else:
         command += ['block', '--run', run['id'], '--question', 'Продолжать?', '--checkpoint', 'Сохранён контекст']

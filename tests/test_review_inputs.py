@@ -22,7 +22,7 @@ class ReviewInputs(unittest.TestCase):
         self.run_id = run['id']
         self.directory = self.root / 'runs' / self.run_id
         self.report = self.directory / 'report.md'
-        self.report.write_text('Результат')
+        self.report.write_text('## Состояние результата\n\nРезультат')
         self.rules = self.root / 'AGENTS.md'
         self.rules.write_text('Правила\n\n## Приёмка\n\nСверить критерии.\n')
 
@@ -87,8 +87,7 @@ class ReviewInputs(unittest.TestCase):
         self.begin()
         proof = self.directory / 'check log.txt'
         proof.write_text('Verified')
-        self.report.write_text('[Проверка](check%20log.txt#ok)\nRequired approval: user-decisions.md\n'
-                               '[web](https://example.test/)\n`[sample](example.txt)`\n')
+        self.report.write_text('## Состояние результата\n\n[Проверка](check%20log.txt#ok)\nRequired approval: user-decisions.md\n[web](https://example.test/)\n`[sample](example.txt)`\n')
         error = self.finish_review()
         self.assertEqual(error['status'], 'failed')
         self.assertIn(str(proof), error['error'])
@@ -122,7 +121,7 @@ class ReviewInputs(unittest.TestCase):
         self.run_id = self.start()['id']
         self.directory = self.root / 'runs' / self.run_id
         self.report = self.directory / 'report.md'
-        self.report.write_text('Result')
+        self.report.write_text('## Состояние результата\n\nResult')
         error = self.finish_review()['error']
         self.assertIn('proof.txt', error)
         self.assertIn('signed.txt', error)
@@ -193,7 +192,7 @@ class ReviewInputs(unittest.TestCase):
         self.report = sub / 'report.md'
         proof = sub / 'file(2(a)).txt'
         uri = self.directory / 'approval 1.txt'
-        self.report.write_text('[Proof](file(2(a)).txt#fragment) [URI](' + uri.as_uri() + '?v=1)')
+        self.report.write_text('## Состояние результата\n\n' + ('[Proof](file(2(a)).txt#fragment) [URI](' + uri.as_uri() + '?v=1)'))
         error = self.finish_review()['error']
         self.assertIn(str(proof), error)
         self.assertIn(str(uri), error)
@@ -205,7 +204,7 @@ class ReviewInputs(unittest.TestCase):
 
     def test_literal_parentheses_do_not_bypass_preflight(self):
         self.begin()
-        self.report.write_text('[Proof](missing(2).txt)')
+        self.report.write_text('## Состояние результата\n\n[Proof](missing(2).txt)')
         self.assertIn('missing(2).txt', self.finish_review()['error'])
 
     def passed_code(self, approval=False, artifact=None):
@@ -213,7 +212,7 @@ class ReviewInputs(unittest.TestCase):
         self.run_id = run['id']
         directory = self.root / 'runs' / self.run_id
         report = directory / 'result.md'
-        report.write_text(f'Required artifact: {wt / "added.txt"}')
+        report.write_text('## Состояние результата\n\n' + (f'Required artifact: {wt / "added.txt"}'))
         decisions = directory / 'user-decisions.md'
         args = []
         if approval:

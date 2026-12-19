@@ -344,11 +344,11 @@ pub fn identity_matches(pid: i64, saved: &Value) -> bool {
     })
 }
 pub fn request_alive(r: &Value) -> bool {
-    let pid = r["pid"].as_i64().unwrap_or(0);
-    pid_alive(pid)
-        && process_running(pid)
-        && !r["identity"].is_null()
-        && identity_matches(pid, &r["identity"])
+    request_state(r) == ProcessState::Alive
+}
+pub fn request_state(r: &Value) -> ProcessState {
+    // The launcher already implements conservative identity/namespace checks.
+    launcher_state(&json!({"worker_pid":r["pid"],"worker_identity":r["identity"]}))
 }
 pub fn machine_id() -> Result<String> {
     #[cfg(target_os = "linux")]

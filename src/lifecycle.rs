@@ -2194,11 +2194,15 @@ pub fn complete_request(c: &Context, a: &Value) -> Result<Value> {
     request["status"] = json!("running");
     request["started_at"] = json!(now());
     c.save(&file, &request)?;
+    let args = json!({"id":r["task"],"status":request["target_status"],"by":request["by"],"note":request["note"],"commit_message":request["commit_message"]});
     let result = (|| {
         c.current(&c.task(s(&r, "task"))?, s(a, "run"))?;
-        let args = json!({"id":r["task"],"status":request["target_status"],"by":request["by"],"note":request["note"],"commit_message":request["commit_message"]});
         complete_locked(c, &args)
     })();
+    if let Err(e) = crate::completion_notice::outcome(c, &r, &args, &result) {
+        eprintln!("Не удалось зарегистрировать исход закрытия: {e:#}");
+        request["notification_error"] = json!(e.to_string());
+    }
     match result {
         Ok(v) if !failure(&v) => request["status"] = json!("completed"),
         Ok(_) => {
@@ -2217,9 +2221,11 @@ pub fn complete_request(c: &Context, a: &Value) -> Result<Value> {
     Ok(request)
 }
 pub fn failure(v: &Value) -> bool {
-    v["action"] == "error"
+    !v["error"].is_null()
+        || v["action"] == "error"
         || v["action"] == "close_reviewers"
         || v["cleanup"]["status"] == "failed"
+        || v["cleanup"]["desktop_layout_error"].is_string()
         || v["temporary_cleanup"]["status"] == "failed"
         || (v["status"] != "cancelled"
             && (v["git_completion"]["status"] == "failed"
@@ -2237,7 +2243,7 @@ pub fn complete(c: &Context, a: &Value) -> Result<Value> {
         if file.exists() {
             let mut req = c.read(&file)?;
             if ["pending", "running"].contains(&s(&req, "status")) {
-                if external::request_alive(&req) {
+                if external::request_state(&req) != external::ProcessState::Absent {
                     ensure!(
                         a["status"] == req["target_status"] && a["by"] == req["by"],
                         "Уже выполняется другой запрос завершения"
@@ -2255,14 +2261,20 @@ pub fn complete(c: &Context, a: &Value) -> Result<Value> {
         }
     }
     let result = complete_locked(c, a);
+    if let Some(r) = &r
+        && let Err(e) = crate::completion_notice::outcome(c, r, a, &result)
+    {
+        eprintln!("Не удалось зарегистрировать исход закрытия: {e:#}");
+    }
     if let Err(e) = &result
         && let Some(r) = &r
         && std::env::var("HERDR_PANE_ID").ok().as_deref() == r["pane"].as_str()
         && r["pane"].is_string()
     {
         let file = request_file(c, r)?;
-        if !file.exists() || !["pending", "running"].contains(&s(&c.read(&file)?, "status")) {
-            c.save(&file,&json!({"token":uuid::Uuid::new_v4().simple().to_string(),"run":r["id"],"task":a["id"],"status":"failed","target_status":a["status"],"by":a["by"],"note":a["note"],"commit_message":a["commit_message"],"requested_at":now(),"finished_at":now(),"error":e.to_string()}))?;
+        if (!file.exists() || !["pending", "running"].contains(&s(&c.read(&file)?, "status")))
+            && let Err(save_error) = c.save(&file,&json!({"token":uuid::Uuid::new_v4().simple().to_string(),"run":r["id"],"task":a["id"],"status":"failed","target_status":a["status"],"by":a["by"],"note":a["note"],"commit_message":a["commit_message"],"requested_at":now(),"finished_at":now(),"error":e.to_string()})) {
+                eprintln!("Не удалось сохранить ошибку закрытия: {save_error:#}");
         }
     }
     result

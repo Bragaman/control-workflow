@@ -130,6 +130,24 @@ impl Drop for Lock {
     }
 }
 impl Context {
+    pub fn try_lock(&self) -> Result<Option<Lock>> {
+        fs::create_dir_all(&self.root)?;
+        let f = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join(".control.lock"))?;
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(Lock(f)));
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(None)
+        } else {
+            Err(error.into())
+        }
+    }
     pub fn lock(&self) -> Result<Lock> {
         fs::create_dir_all(&self.root)?;
         let f = OpenOptions::new()

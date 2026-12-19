@@ -259,6 +259,246 @@ print(json.dumps({"result": layout_ids(r)}))
 
 
 class ControlTests(unittest.TestCase):
+    def assert_completion_target(self, run, expected):
+        task = run['task']
+        views = [next(t for t in self.cli('tasks', '--all') if t['id'] == task),
+                 self.cli('show', 'tasks', task), self.cli('run', run['id']),
+                 self.cli('run', run['id'], '--compact')]
+        for surface, view in enumerate(views):
+            with self.subTest(surface=surface, expected=expected):
+                problem = view['completion_problem']
+                self.assertEqual(problem['target_status'], expected)
+                if expected:
+                    self.assertIn('--status ' + expected, problem['next'])
+                else:
+                    self.assertIn('неизвестна', problem['next'])
+                    self.assertNotIn('--status done', problem['next'])
+                    self.assertNotIn('по сохранённому поручению', problem['next'])
+
+    def test_completion_next_keeps_command_target_before_status_change(self):
+        for phase in ('running', 'review'):
+            key = 'before-' + phase
+            self.create(key, '--agent-review-policy', 'manual')
+            run = self.start(key)
+            if phase == 'review':
+                report = self.root / 'intent-report.md'
+                report.write_text('## Состояние результата\nVerified')
+                self.cli('finish', '--run', run['id'], '--report', str(report))
+            # An older failed acceptance must not override this new cancellation.
+            path = self.root / 'runs' / run['id'] / 'completion-request.json'
+            path.write_text(json.dumps(dict(status='failed', token='old', target_status='done', error='Old failure')))
+            self.env['FAKE_SOCKET_SUFFIX'] = '.changed'
+            self.cli('complete', key, '--status', 'cancelled', ok=False)
+            self.env.pop('FAKE_SOCKET_SUFFIX')
+            self.assertEqual(self.cli('show', 'tasks', key)['status'], phase)
+            self.assert_completion_target(run, 'cancelled')
+
+    def test_completion_next_legacy_unknown_and_changed_intent(self):
+        run = self.review()
+        path = self.root / 'runs' / run['id'] / 'completion-request.json'
+        # A changed request supersedes a previous notice, also for tokenless legacy data.
+        for goal in ('cancelled', 'done', None, 'cancelled', None):
+            request = dict(status='failed', error='Legacy failure')
+            if goal is not None:
+                request['target_status'] = goal
+            path.write_text(json.dumps(request))
+            self.assert_completion_target(run, goal)
+        # Once cancellation is saved, the terminal status is sufficient for retry.
+        self.env['FAKE_CLOSE_FAIL'] = '1'
+        self.cli('complete', 'task1', '--status', 'cancelled', ok=False)
+        self.assert_completion_target(run, 'cancelled')
+        self.env.pop('FAKE_CLOSE_FAIL')
+        self.cli('complete', 'task1', '--status', 'cancelled')
+        self.assertEqual(self.cli('tasks'), [])
+
+    def test_background_completion_keeps_cancellation_before_status_change(self):
+        self.create('task1', '--agent-review-policy', 'manual')
+        run = self.start()
+        path = self.root / 'runs' / run['id'] / 'completion-request.json'
+        request = dict(run=run['id'], task='task1', status='pending', token='background-intent',
+                       target_status='cancelled', by='user', note='Cancel', commit_message=None)
+        path.write_text(json.dumps(request))
+        self.env['FAKE_SOCKET_SUFFIX'] = '.changed'
+        self.cli('_complete-request', run['id'], request['token'], ok=False)
+        self.env.pop('FAKE_SOCKET_SUFFIX')
+        self.assertEqual(json.loads(path.read_text())['status'], 'failed')
+        self.assertEqual(self.cli('show', 'tasks', 'task1')['status'], 'running')
+        self.assert_completion_target(run, 'cancelled')
+        self.cli('complete', 'task1', '--status', 'cancelled')
+        self.assertEqual(self.cli('tasks'), [])
+
+    def test_finish_requires_state_section_before_any_submission_write(self):
+        self.create('task1', '--agent-review-policy', 'auto')
+        run = self.start()
+        directory = self.root / 'runs' / run['id']
+        report = self.root / 'submission.md'
+        def saved():
+            paths = [directory / 'result.md', directory / 'state.json', directory / 'agent-review.json',
+                     self.root / 'tasks/task1.json']
+            paths += list((self.root / 'memory').rglob('*.md')) + list((self.root / 'memory').rglob('*.json'))
+            return {str(p): p.read_bytes() if p.exists() else None for p in paths}
+        invalid = ['', 'Result', '# Состояние результата\nDone',
+                   'Intro\n## Состояние результата\nDone', '## Состояние результата',
+                   '## Состояние результата\n \n', '## Состояние результата\n\n## Details\nDone',
+                   '## Состояние результата\n\n### Details\nDone',
+                   '## Состояние результата\n  \n # Details\nDone']
+        for repeated in (False, True):
+            if repeated:
+                # Legacy saved report/snapshot remain readable. Invalid resubmission preserves them.
+                (directory / 'result.md').write_text('Legacy result without the new section')
+                self.assertNotIn('reported_at_submission', self.cli('run', run['id'])['result_summary'])
+                for path in (directory / 'state.json', self.root / 'tasks/task1.json'):
+                    state = json.loads(path.read_text())
+                    state['status'] = 'running'
+                    path.write_text(json.dumps(state))
+            for text in invalid:
+                with self.subTest(repeated=repeated, text=text):
+                    before = saved()
+                    report.write_text(text)
+                    error = self.cli('finish', '--run', run['id'], '--report', str(report), ok=False)['error']
+                    self.assertIn('## Состояние результата', error)
+                    self.assertEqual(saved(), before)
+            if not repeated:
+                report.write_text(' \n## Состояние результата\r\n\r\nChecked\r\n\r\n## Details\r\nDone')
+                out = self.cli('finish', '--run', run['id'], '--report', str(report))
+                self.assertEqual(out['agent_review']['status'], 'pending')
+                self.assertEqual(self.cli('run', run['id'])['result_summary']['reported_at_submission'], 'Checked')
+                self.assertEqual(self.cli('run', run['id'])['result_revision'], 1)
+        report.write_text('## Состояние результата\nCorrected')
+        self.cli('finish', '--run', run['id'], '--report', str(report))
+        self.assertEqual(self.cli('run', run['id'])['result_revision'], 2)
+
+    def test_completion_problem_visible_after_done_and_resolves_without_duplicates(self):
+        run = self.review()
+        self.env['FAKE_CLOSE_FAIL'] = '1'
+        out = self.cli('complete', 'task1', ok=False)
+        self.assertEqual(out['status'], 'done')
+        self.assertEqual(out['cleanup']['status'], 'failed')
+        before_calls = self.calls()
+        for _ in range(2):
+            row = self.cli('tasks')[0]
+            self.assertEqual(row['id'], 'task1')
+            self.assertEqual(row['completion_problem']['stages']['cleanup'], 'failed')
+            self.assertIn('complete task1', row['completion_problem']['next'])
+            self.assertIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+            self.assertIn('completion_problem', self.cli('run', run['id'], '--compact'))
+        self.assertEqual(self.calls(), before_calls)
+        notices = [n for n in self.cli('notifications') if n.get('kind') == 'completion_failure']
+        self.assertEqual(len(notices), 1)
+        self.cli('notice-ack', notices[0]['id'])
+        self.assertIn('completion_problem', self.cli('tasks')[0])
+        self.env.pop('FAKE_CLOSE_FAIL')
+        self.cli('complete', 'task1')
+        self.assertEqual(self.cli('tasks'), [])
+        self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        self.assertFalse(any(n.get('kind') == 'completion_failure' for n in self.cli('notifications')))
+        archived = json.loads((self.root / 'notifications' / (notices[0]['id'] + '.json')).read_text())
+        self.assertFalse(archived['active'])
+        self.assertTrue(archived['resolved_at'])
+
+    def test_completion_notices_reconcile_legacy_failures_and_limit_scope(self):
+        run = self.review()
+        self.cli('complete', 'task1')
+        directory = self.root / 'runs' / run['id']
+        path = directory / 'state.json'
+        original = json.loads(path.read_text())
+        self.cli('project-create', 'other', '--name', 'Other')
+        self.cli('task-create', 'foreign', '--project', 'other', '--title', 'Other', '--goal', 'Other',
+                 '--acceptance', 'Other')
+        foreign = self.root / 'tasks/foreign.json'
+        before = foreign.read_bytes()
+        archive = self.root / 'notifications/unrelated.json'
+        archive.write_text(json.dumps({'title': 'Other type', 'run': 'unrelated'}))
+        archive_before = archive.read_bytes()
+        calls = self.calls()
+        for stage in ('git_completion', 'worktree_cleanup', 'cleanup', 'temporary_cleanup'):
+            state = {**original, stage: {'status': 'failed', 'error': 'synthetic ' + stage}}
+            path.write_text(json.dumps(state))
+            row = self.cli('tasks', '--project', 'lab')[0]
+            self.assertIn(stage, row['completion_problem']['error'])
+            self.assertEqual(row['status'], 'done')
+            self.assertIn('completion_problem', self.cli('run', run['id']) )
+            path.write_text(json.dumps({**state, 'adapter': 'freehand'}))
+            self.assertIn('completion_problem', self.cli('run', run['id']))
+            self.assertIn('completion_problem', self.cli('run', run['id'], '--compact'))
+            self.cli('tasks', '--project', 'lab')
+            self.assertEqual(len(list((self.root / 'notifications').glob('notice-completion-*.json'))), 1)
+        self.assertEqual(self.calls(), calls)
+        self.assertEqual(foreign.read_bytes(), before)
+        self.assertEqual(archive.read_bytes(), archive_before)
+        path.write_text(json.dumps(original))
+        self.assertEqual(self.cli('tasks', '--project', 'lab'), [])
+        self.assertTrue(any(n['title'] == 'Other type' for n in self.cli('notifications')))
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux process identity fixture')
+    def test_completion_request_reconciliation_requires_confirmed_process_absence(self):
+        run = self.review()
+        directory = self.root / 'runs' / run['id']
+        path = directory / 'completion-request.json'
+        stat = Path('/proc/self/stat').read_text().rsplit(')', 1)[1].split()
+        identity = dict(boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                        start_ticks=stat[19], pid_namespace=os.readlink('/proc/self/ns/pid'))
+        original = dict(run=run['id'], task='task1', status='running', pid=os.getpid(),
+                        identity=identity, target_status='done', by='user')
+        for req in (original, {**original, 'pid': 2147483647, 'identity': None},
+                    {**original, 'pid': 2147483647, 'identity': {**identity, 'pid_namespace': 'foreign'}},
+                    {**original, 'pid': 2147483647, 'identity': {k: v for k, v in identity.items() if k != 'pid_namespace'}}):
+            path.write_text(json.dumps(req))
+            self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+            self.assertEqual(json.loads(path.read_text())['status'], 'running')
+            self.assertEqual(self.cli('complete', 'task1')['status'], 'completion_requested')
+        dead = {**original, 'pid': 2147483647}
+        path.write_text(json.dumps(dead))
+        self.assertIn('completion_problem', self.cli('tasks')[0])
+        self.assertEqual(json.loads(path.read_text())['status'], 'interrupted')
+        self.cli('tasks')
+        self.assertEqual(len([n for n in self.cli('notifications') if n.get('kind') == 'completion_failure']), 1)
+        self.cli('complete', 'task1')
+        self.assertEqual(self.cli('tasks'), [])
+
+    def test_completion_legacy_request_problem_and_explicit_foreign_request(self):
+        run = self.review()
+        path = self.root / 'runs' / run['id'] / 'completion-request.json'
+        foreign = dict(run='another-run', task='another-task', status='failed', error='Foreign failure')
+        path.write_text(json.dumps(foreign))
+        self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        self.assertEqual(json.loads(path.read_text()), foreign)
+        path.write_text(json.dumps(dict(status='failed', error='Legacy failure')))
+        self.assertIn('Legacy failure', self.cli('show', 'tasks', 'task1')['completion_problem']['error'])
+        self.cli('complete', 'task1')
+        self.assertEqual(self.cli('tasks'), [])
+
+    def test_completion_inspection_during_locked_operation_does_not_wait_or_interrupt(self):
+        import fcntl
+        run = self.review()
+        path = self.root / 'runs' / run['id'] / 'completion-request.json'
+        request = dict(run=run['id'], task='task1', status='running', pid=99999999,
+                       identity=run['worker_identity'], target_status='done', by='user')
+        path.write_text(json.dumps(request))
+        with (self.root / '.control.lock').open('r+') as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            self.assertNotIn('completion_problem', self.cli('tasks')[0])
+            self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+            self.assertNotIn('completion_problem', self.cli('run', run['id'], '--compact'))
+            self.assertEqual(json.loads(path.read_text()), request)
+        self.assertIn('completion_problem', self.cli('tasks')[0])
+
+    def test_completion_notice_write_failure_keeps_original_operation_result(self):
+        run = self.review()
+        notice_path = self.root / 'notifications' / ('notice-completion-' + run['id'] + '.json')
+        notice_path.mkdir()
+        error = self.cli('complete', 'task1', '--by', 'someone', ok=False)['error']
+        self.assertIn('Принимает назначенный reviewer', error)
+        self.env['FAKE_CLOSE_FAIL'] = '1'
+        result = self.cli('complete', 'task1', ok=False)
+        self.assertEqual(result['cleanup']['status'], 'failed')
+        self.assertEqual(result['status'], 'done')
+        notice_path.rmdir()
+        self.assertIn('completion_problem', self.cli('tasks')[0])
+        self.env.pop('FAKE_CLOSE_FAIL')
+        self.cli('complete', 'task1')
+        self.assertEqual(self.cli('tasks'), [])
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -665,7 +905,7 @@ class ControlTests(unittest.TestCase):
         r, a = self.agent_review_changes()
         self.cli("task-set", "task1", "--agent-review-policy", "auto")
         self.cli("review-feedback", "--run", r["id"], "--id", a["id"])
-        report = self.root / "fixed.md"; report.write_text("Исправлено")
+        report = self.root / "fixed.md"; report.write_text('## Состояние результата\n\nИсправлено')
         out = self.cli("finish", "--run", r["id"], "--report", str(report))
         self.assertEqual(out["agent_review"]["status"], "pending")
         self.assertNotEqual(out["agent_review"]["id"], a["id"])
@@ -696,7 +936,7 @@ class ControlTests(unittest.TestCase):
         self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--user-requested")
         self.assertEqual(self.cli("show", "tasks", "task1")["status"], "running")
         self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--delivered")
-        report = self.root / "fixed.md"; report.write_text("Исправлено по поручению")
+        report = self.root / "fixed.md"; report.write_text('## Состояние результата\n\nИсправлено по поручению')
         self.cli("finish", "--run", r["id"], "--report", str(report))
         # Duplicate preparation/ACK cannot reopen a completed submission.
         self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--user-requested")
@@ -723,7 +963,7 @@ class ControlTests(unittest.TestCase):
         stable = self.root / "stable.txt"
         stable.write_text("fixed evidence")
         report = self.root / "fixed.md"
-        report.write_text("Исправлен состав артефактов")
+        report.write_text('## Состояние результата\n\nИсправлен состав артефактов')
         out = self.cli("finish", "--run", r["id"], "--report", str(report), "--artifact", str(stable))
         b = out["agent_review"]
         self.assertEqual(b["status"], "pending")
@@ -779,13 +1019,13 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(permission["feedback_user_requested"])
         current = self.start()
         self.assertIn(str(self.root / 'runs' / old['id'] / 'agent-review.json'), (self.root / 'runs' / current['id'] / 'assignment.md').read_text())
-        report = self.root / "new-run.md"; report.write_text("Continued")
+        report = self.root / "new-run.md"; report.write_text('## Состояние результата\n\nContinued')
         self.cli("finish", "--run", current["id"], "--report", str(report))
 
     def test_automatic_return_limit_survives_new_run(self):
         self.create('task1', '--agent-review-policy', 'auto')
         old = self.start()
-        initial = self.root / 'initial-review.md'; initial.write_text('Initial submission')
+        initial = self.root / 'initial-review.md'; initial.write_text('## Состояние результата\n\nInitial submission')
         first = self.cli('finish', '--run', old['id'], '--report', str(initial))['agent_review']
         self.cli('review-claim', '--run', old['id'], '--id', first['id'], '--actor', 'reviewer1')
         first_verdict = self.root / 'first-verdict.json'
@@ -795,7 +1035,7 @@ class ControlTests(unittest.TestCase):
         self.cli('review-feedback', '--run', old['id'], '--id', first['id'])
         self.cli('interrupt', 'task1', '--reason', 'executor disappeared')
         current = self.start()
-        report = self.root / 'continued.md'; report.write_text('Fixed')
+        report = self.root / 'continued.md'; report.write_text('## Состояние результата\n\nFixed')
         self.cli('finish', '--run', current['id'], '--report', str(report))
         second = self.cli('review-request', '--run', current['id'])
         self.cli('review-claim', '--run', current['id'], '--id', second['id'], '--actor', 'reviewer2')
@@ -1055,7 +1295,7 @@ class ControlTests(unittest.TestCase):
         self.assertTrue(resumed['continuation_user_requested_at'])
         self.assertEqual(resumed['feedback_message'], 'task1: Старые подготовленные замечания')
         current = self.start()
-        report = self.root / 'legacy-continued.md'; report.write_text('Continued')
+        report = self.root / 'legacy-continued.md'; report.write_text('## Состояние результата\n\nContinued')
         attempt = self.cli('finish', '--run', current['id'], '--report', str(report))['agent_review']
         self.cli('review-claim', '--run', current['id'], '--id', attempt['id'], '--actor', 'reviewer2')
         verdict = self.root / 'legacy-verdict.json'
@@ -1100,7 +1340,7 @@ class ControlTests(unittest.TestCase):
             self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--delivered")
             self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--delivered")
             report = self.root / "new.md"
-            report.write_text("Исправление " + str(cycle))
+            report.write_text('## Состояние результата\n\n' + ("Исправление " + str(cycle)))
             self.cli("finish", "--run", r["id"], "--report", str(report))
             a = self.cli("review-request", "--run", r["id"])
         # Review itself never creates herdr tabs or changes the acceptance reviewer.
@@ -1335,12 +1575,12 @@ class ControlTests(unittest.TestCase):
         self.create('auto', '--agent-review-policy', 'auto')
         auto = self.start('auto')
         auto_dir = self.root / 'runs' / auto['id']
-        report = self.root / 'report.md'; report.write_text('Saved result')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nSaved result')
         error = self.cli('finish', '--run', auto['id'], '--report', str(report),
                          '--artifact', str(auto_dir), ok=False)['error']
         self.assertIn(str(auto_dir / 'state.json'), error)
         self.assertEqual(self.cli('run', auto['id'])['status'], 'running')
-        self.assertEqual((auto_dir / 'result.md').read_text(), 'Saved result')
+        self.assertEqual((auto_dir / 'result.md').read_text(), '## Состояние результата\n\nSaved result')
         self.assertFalse((auto_dir / 'agent-review.json').exists())
         self.assertFalse((auto_dir / 'reviews').exists())
         fixed = self.root / 'git-completion.json'; fixed.write_text('Frozen evidence')
@@ -1368,7 +1608,7 @@ class ControlTests(unittest.TestCase):
         history = directory / 'agent-review.json'
         blocker = directory / 'reviews'; blocker.write_text('Block snapshot writes')
         self.cli('review-request', '--run', r['id'], '--artifact', str(frozen.parent), ok=False)
-        self.assertEqual((directory / 'result.md').read_text(), 'Проверенный результат')
+        self.assertEqual((directory / 'result.md').read_text(), '## Состояние результата\n\nПроверенный результат')
         self.assertFalse(history.exists())
         blocker.unlink()
         a = self.cli('review-request', '--run', r['id'])
@@ -1458,12 +1698,12 @@ class ControlTests(unittest.TestCase):
         directory = self.root / 'runs' / run
         service = directory / 'launcher.log'
         original = service.read_bytes()
-        report = self.root / 'report.md'; report.write_text('Quick worker finished')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nQuick worker finished')
         error = self.cli('finish', '--run', run, '--report', str(report),
                          '--artifact', str(service), ok=False)['error']
         self.assertIn(str(service), error)
         self.assertEqual(self.cli('run', run)['status'], 'launching')
-        self.assertEqual((directory / 'result.md').read_text(), 'Quick worker finished')
+        self.assertEqual((directory / 'result.md').read_text(), '## Состояние результата\n\nQuick worker finished')
         self.assertFalse((directory / 'agent-review.json').exists())
         frozen = self.root / 'launcher.log'; frozen.write_bytes(original)
         a = self.cli('finish', '--run', run, '--report', str(report),
@@ -1490,11 +1730,11 @@ class ControlTests(unittest.TestCase):
         service = directory / 'git-completion.json'
         target = self.root / 'target.json'; target.write_text('{}')
         service.symlink_to(target)
-        report = self.root / 'report.md'; report.write_text('Saved result')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nSaved result')
         error = self.cli('finish', '--run', r['id'], '--report', str(report),
                          '--artifact', str(service), ok=False)['error']
         self.assertIn(str(service), error)
-        self.assertEqual((directory / 'result.md').read_text(), 'Saved result')
+        self.assertEqual((directory / 'result.md').read_text(), '## Состояние результата\n\nSaved result')
         self.assertEqual(self.cli('run', r['id'])['status'], 'running')
         self.assertFalse((directory / 'agent-review.json').exists())
         self.cli('finish', '--run', r['id'], '--report', str(report))
@@ -1510,7 +1750,7 @@ class ControlTests(unittest.TestCase):
         r = self.start()
         target = self.root / "target.txt"; target.write_text("outside")
         link = self.root / "artifact-link"; link.symlink_to(target)
-        report = self.root / "report.md"; report.write_text("Отчёт")
+        report = self.root / "report.md"; report.write_text('## Состояние результата\n\nОтчёт')
         self.cli("finish", "--run", r["id"], "--report", str(report), "--artifact", str(link))
         a = self.cli("review-request", "--run", r["id"])
         snapshot = json.loads(Path(a["snapshot"]).read_text())
@@ -1550,7 +1790,7 @@ class ControlTests(unittest.TestCase):
         task = json.loads(path.read_text()); task.pop('agent_review_policy'); path.write_text(json.dumps(task))
         r = self.start()
         self.assertIn('manual', (self.root / 'runs' / r['id'] / 'assignment.md').read_text())
-        report = self.root / 'legacy-report.md'; report.write_text('Legacy result')
+        report = self.root / 'legacy-report.md'; report.write_text('## Состояние результата\n\nLegacy result')
         out = self.cli('finish', '--run', r['id'], '--report', str(report))
         self.assertIsNone(out['agent_review'])
         self.assertNotIn('agent_review_policy', json.loads(path.read_text()))
@@ -1560,7 +1800,7 @@ class ControlTests(unittest.TestCase):
         self.create("task1", "--agent-review-policy", "auto")
         r = self.start()
         artifact = self.root / "artifact.txt"; artifact.write_text("actual result")
-        report = self.root / "report.md"; report.write_text("Отчёт")
+        report = self.root / "report.md"; report.write_text('## Состояние результата\n\nОтчёт')
         out = self.cli("finish", "--run", r["id"], "--report", str(report), "--artifact", str(artifact))
         self.assertEqual(out["agent_review"]["status"], "pending")
         snap = json.loads(Path(out["agent_review"]["snapshot"]).read_text())
@@ -1571,7 +1811,7 @@ class ControlTests(unittest.TestCase):
     def test_auto_review_late_artifact_replaces_finish_attempt(self):
         self.create('task1', '--agent-review-policy', 'auto')
         run = self.start()
-        report = self.root / 'report.md'; report.write_text('Отчёт')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nОтчёт')
         first = self.cli('finish', '--run', run['id'], '--report', str(report))['agent_review']
         artifact = self.root / 'artifact.txt'; artifact.write_text('Результат')
         current = self.cli('review-request', '--run', run['id'], '--artifact', str(artifact))
@@ -1587,7 +1827,7 @@ class ControlTests(unittest.TestCase):
         for value in ('Проверить', 'Проверки проходят', 'Проект: lab (', r['id'],
                       'docs/worker.md', '--state-root', '--bindings-root'):
             self.assertIn(value, assignment)
-        report = self.root / 'report.md'; report.write_text('Ready for review')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nReady for review')
         out = self.cli('finish', '--run', r['id'], '--report', str(report))
         self.assertEqual(out['handoff']['action'], 'run_independent_review')
         self.assertFalse(out['handoff']['ready_for_user'])
@@ -1612,7 +1852,7 @@ class ControlTests(unittest.TestCase):
     def test_auto_review_failed_and_exhausted_cycles_never_report_ready(self):
         self.create('task1', '--agent-review-policy', 'auto')
         r = self.start()
-        report = self.root / 'report.md'; report.write_text('Review this')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nReview this')
         for cycle in range(4):
             a = self.cli('finish', '--run', r['id'], '--report', str(report))['agent_review']
             self.cli('review-claim', '--run', r['id'], '--id', a['id'], '--actor', f'reviewer-{cycle}')
@@ -1633,7 +1873,7 @@ class ControlTests(unittest.TestCase):
     def test_auto_review_snapshot_failure_is_visible_without_ready_notice(self):
         self.create('task1', '--agent-review-policy', 'auto')
         r = self.start()
-        report = self.root / 'report.md'; report.write_text('Review this')
+        report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nReview this')
         out = self.cli('finish', '--run', r['id'], '--report', str(report),
                        '--artifact', str(self.root / 'missing'))
         self.assertEqual(out['agent_review']['status'], 'failed')
@@ -1653,7 +1893,7 @@ class ControlTests(unittest.TestCase):
         self.cli('review-feedback', '--run', r['id'], '--id', previous['id'])
         self.cli('review-feedback', '--run', r['id'], '--id', previous['id'], '--delivered')
         report = self.root / 'fixed.md'
-        report.write_text('Fixed result')
+        report.write_text('## Состояние результата\n\nFixed result')
         artifact = self.root / 'missing-artifact'
         finished = self.cli('finish', '--run', r['id'], '--report', str(report), '--artifact', str(artifact))
         self.assertEqual(finished['handoff']['action'], 'report_review_failure')
@@ -1832,12 +2072,12 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(result["checkpoint"], "Сохранено")
         self.cli("answer", "task1", "--text", "Продолжай")
         report = self.root / "report.md"
-        report.write_text("Готово")
+        report.write_text('## Состояние результата\n\nГотово')
         self.cli("finish", "--run", run["id"], "--report", str(report))
         result = self.cli("open", "task1")[0]
         self.assertEqual(result["action"], "result")
         self.assertEqual(result["status"], "review")
-        self.assertEqual(Path(result["result"]).read_text(), "Готово")
+        self.assertEqual(Path(result["result"]).read_text(), "## Состояние результата\n\nГотово")
         self.assertEqual(sum(c[:2] == ["agent", "start"] for c in self.calls()), 1)
 
     def test_open_legacy_absent_workspace_recovers_but_existing_refuses(self):
@@ -2571,7 +2811,7 @@ class ControlTests(unittest.TestCase):
                     env["FAKE_OMIT_AGENT"] = "1"
                 else:
                     report = self.root / "report.md"
-                    report.write_text("Проверенный результат")
+                    report.write_text('## Состояние результата\n\nПроверенный результат')
                     args = ("--report", str(report))
                 self.cli(action, "--run", key, *args, env=env)
                 run = self.cli("run", key)
@@ -2630,7 +2870,7 @@ class ControlTests(unittest.TestCase):
                                  "--checkpoint", "Контекст сохранён")
                     else:
                         report = self.root / "report.md"
-                        report.write_text("Проверенный результат")
+                        report.write_text('## Состояние результата\n\nПроверенный результат')
                         self.cli(action, "--run", opened["run"], "--report", str(report))
                     gate.touch()
                     run = self.wait_launcher(opened["run"])
@@ -2647,7 +2887,7 @@ class ControlTests(unittest.TestCase):
                         question = json.loads((self.root / "runs" / run["id"] / "questions.json").read_text())
                         self.assertEqual(question["question"], "Как продолжать?")
                     else:
-                        self.assertEqual((self.root / "runs" / run["id"] / "result.md").read_text(), "Проверенный результат")
+                        self.assertEqual((self.root / "runs" / run["id"] / "result.md").read_text(), "## Состояние результата\n\nПроверенный результат")
         self.assertFalse(any("Не удалось запустить" in n["title"] for n in self.cli("notifications")))
 
     def test_open_records_herdr_confirmation_after_late_progress(self):
@@ -2735,7 +2975,7 @@ class ControlTests(unittest.TestCase):
         state.update(status="launch_failed", error="Legacy failure summary")
         state_file.write_text(json.dumps(state))
         report = self.root / "report.md"
-        report.write_text("Проверенный результат")
+        report.write_text('## Состояние результата\n\nПроверенный результат')
         self.cli("finish", "--run", key, "--report", str(report))
         run = self.cli("run", key)
         self.assertEqual(run["historical_startup_error"], startup_error)
@@ -2811,7 +3051,7 @@ class ControlTests(unittest.TestCase):
         self.cli("block", "--run", r["id"], "--question", "Ещё вопрос?", "--checkpoint", "Продолжили")
         self.cli("answer", "task1", "--text", "Да")
         report = self.root / "report.md"
-        report.write_text("Работа после ответа завершена и проверена.")
+        report.write_text('## Состояние результата\n\nРабота после ответа завершена и проверена.')
         self.cli("finish", "--run", r["id"], "--report", str(report))
         self.assertEqual(self.cli("run", r["id"])["status"], "review")
         self.assertEqual(self.cli("show", "tasks", "task1")["runs"], [r["id"]])
@@ -3148,7 +3388,7 @@ class ControlTests(unittest.TestCase):
         started = self.cli("start", "task1")
         run = self.wait_run(started["run"], "launch_failed")
         report = self.root / "report.md"
-        report.write_text("Исполнитель выполнил работу после ошибки готовности")
+        report.write_text('## Состояние результата\n\nИсполнитель выполнил работу после ошибки готовности')
         self.cli("finish", "--run", run["id"], "--report", str(report))
         finished = self.cli("run", run["id"])
         self.assertEqual(finished["status"], "review")
@@ -3165,7 +3405,7 @@ class ControlTests(unittest.TestCase):
         self.create()
         first = self.start()
         report = self.root / "report.md"
-        report.write_text("Результат")
+        report.write_text('## Состояние результата\n\nРезультат')
         self.cli("interrupt", "task1", "--reason", "Остановлен")
         self.cli("finish", "--run", first["id"], "--report", str(report), ok=False)
         second = self.start()
@@ -3182,7 +3422,7 @@ class ControlTests(unittest.TestCase):
         self.create("task1", "--agent-review-policy", "manual")
         r = self.start()
         report = self.root / "report.md"
-        report.write_text("Изменения проверены. Ограничения описаны.")
+        report.write_text('## Состояние результата\n\nИзменения проверены. Ограничения описаны.')
         decisions = self.root / "decisions.md"
         decisions.write_text("Решение и причина выбора.")
         self.cli("finish", "--run", r["id"], "--report", str(report), "--decisions", str(decisions))
@@ -3201,7 +3441,7 @@ class ControlTests(unittest.TestCase):
         self.create("task1", "--agent-review-policy", "manual")
         r = self.start()
         report = self.root / "report.md"
-        report.write_text("Проверенный результат")
+        report.write_text('## Состояние результата\n\nПроверенный результат')
         self.cli("finish", "--run", r["id"], "--report", str(report))
         return r
 
@@ -3258,7 +3498,7 @@ class ControlTests(unittest.TestCase):
         full = self.cli('run', r['id'])['result_summary']
         self.assertEqual(full['acceptance']['note'], 'Принято')
         self.assertIn('evidence.json', full['current_result_text'])
-        self.assertEqual(Path(full['development_result']).read_text(), 'Проверенный результат')
+        self.assertEqual(Path(full['development_result']).read_text(), '## Состояние результата\n\nПроверенный результат')
         self.assertEqual(self.cli('open', 'task1')[0]['result_summary']['acceptance'], summary['acceptance'])
 
     def test_session_capture_does_not_adopt_replaced_terminal(self):
@@ -3319,7 +3559,7 @@ class ControlTests(unittest.TestCase):
             self.create(status)
             run = self.start(status)
             report = self.root / "report.md"
-            report.write_text("Проверенный результат")
+            report.write_text('## Состояние результата\n\nПроверенный результат')
             self.cli("finish", "--run", run["id"], "--report", str(report))
             directory = self.root / "runs" / run["id"]
             state = (directory / "state.json").read_bytes()
@@ -3368,12 +3608,14 @@ class ControlTests(unittest.TestCase):
 
     def test_complete_accepts_and_closes_saved_tab_idempotently(self):
         r = self.review()
+        notices = self.cli('notifications')
         result = self.cli("complete", "task1")
         self.assertEqual(result["status"], "done")
         self.assertEqual(result["cleanup"]["status"], "closed")
         self.assertEqual(self.cli("run", r["id"])["status"], "done")
         self.assertTrue((self.root / "runs" / r["id"] / "result.md").exists())
         self.cli("complete", "task1")
+        self.assertEqual(self.cli('notifications'), notices)
         calls = self.calls()
         self.assertEqual([c for c in calls if c[:2] == ["tab", "close"]],
                          [["tab", "close", r["tab"]]])
@@ -3422,7 +3664,7 @@ class ControlTests(unittest.TestCase):
         (wt / "example.txt").write_text("task change")
         (wt / "added.txt").write_text("task artifact")
         report = self.root / "report.md"
-        report.write_text("Код проверен и готов к приёмке")
+        report.write_text('## Состояние результата\n\nКод проверен и готов к приёмке')
         self.cli("finish", "--run", r["id"], "--report", str(report))
         return repo, wt, r
 
@@ -3865,6 +4107,8 @@ class ControlTests(unittest.TestCase):
         failure = self.fail_worktree_remove(wt)
         result = self.cli("complete", "task1", "--commit-message", "Save task changes", ok=False)
         self.assertEqual(result["worktree_cleanup"]["status"], "failed")
+        problem = self.cli('show', 'tasks', 'task1')['completion_problem']
+        self.assertIn('worktree_cleanup', problem['error'])
         state = self.cli("run", r["id"])
         self.assertTrue(state["git_completion"]["repositories"][0]["removal_pending"])
         self.assertFalse(Path(str(self.log) + ".workspace-closed").exists())
@@ -3982,6 +4226,10 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(first['cleanup']['status'], 'closed')
             self.assertEqual(first['temporary_cleanup']['status'], 'failed')
             self.assertTrue(path.is_socket())
+            row = self.cli('tasks')[0]
+            self.assertEqual(row['status'], 'done')
+            self.assertEqual(row['completion_problem']['stages']['cleanup'], 'closed')
+            self.assertEqual(row['completion_problem']['stages']['temporary_cleanup'], 'failed')
         head = self.git(repo, 'rev-parse', 'HEAD')
         self.assertFalse(wt.exists())
         calls = self.calls()
@@ -3996,6 +4244,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(second['git_completion'], first['git_completion'])
         self.assertEqual(self.calls(), calls)
         self.assertEqual(self.git(repo, 'rev-parse', 'HEAD'), head)
+
 
     def test_complete_main_removed_tree_close_retry_never_calls_git(self):
         repo, wt, r = self.code_review()
@@ -4044,6 +4293,8 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(result["status"], "cancelled")
         self.assertTrue(wt.exists())
         self.assertEqual((wt / "added.txt").read_text(), "task artifact")
+        self.assertEqual(self.cli('tasks'), [])
+        self.assertFalse(any(n.get('kind') == 'completion_failure' for n in self.cli('notifications')))
 
     def test_complete_removes_worktree_local_git_config(self):
         repo, wt, r = self.code_review()
@@ -4451,6 +4702,7 @@ class ControlTests(unittest.TestCase):
 
     def test_complete_own_tab_detaches_and_closes_without_controller(self):
         r = self.review()
+        notices = self.cli('notifications')
         self.env["HERDR_PANE_ID"] = "w7:p1"
         result = self.cli("complete", "task1", "--note", "Поручение пользователя")
         self.assertEqual(result["status"], "completion_requested")
@@ -4459,6 +4711,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.cli("run", r["id"])["cleanup"]["status"], "closed")
         self.cli("complete", "task1")
         self.assertEqual(len([c for c in self.calls() if c[:2] == ["tab", "close"]]), 1)
+        self.assertEqual(self.cli('notifications'), notices)
 
     def test_complete_own_tab_parallel_requests_do_not_duplicate(self):
         r = self.review()
@@ -4514,9 +4767,14 @@ class ControlTests(unittest.TestCase):
         self.cli("complete", "task1")
         self.wait_completion(r, "failed")
         self.assertEqual(self.cli("run", r["id"])["cleanup"]["status"], "failed")
+        self.assertIn('completion_problem', self.cli('tasks')[0])
+        notices = [n for n in self.cli('notifications') if n.get('kind') == 'completion_failure']
+        self.assertEqual(len(notices), 1)
         del self.env["FAKE_CLOSE_FAIL"]
         self.cli("complete", "task1")
         self.wait_completion(r)
+        self.assertEqual(self.cli('tasks'), [])
+        self.assertFalse(any(n.get('kind') == 'completion_failure' for n in self.cli('notifications')))
 
     def test_complete_own_tab_cancel_keeps_worktree(self):
         repo, wt, r = self.code_review()
@@ -4546,7 +4804,8 @@ class ControlTests(unittest.TestCase):
     def test_complete_recovers_dead_request(self):
         r = self.review()
         file = self.root / "runs" / r["id"] / "completion-request.json"
-        file.write_text(json.dumps(dict(status="running", pid=99999999, identity={},
+        file.write_text(json.dumps(dict(status="running", pid=99999999, identity=r['worker_identity'],
+                                        run=r['id'], task='task1',
                                         target_status="done", by="user")))
         self.env["HERDR_PANE_ID"] = "w7:p1"
         self.cli("complete", "task1")

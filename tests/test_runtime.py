@@ -35,7 +35,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(assignment.count('Проверки проходят'), 1)
         self.assertIn('Приёмка: user', assignment)
         report = self.root / 'report.md'
-        report.write_text('Результат')
+        report.write_text('## Состояние результата\n\nРезультат')
         review = self.cli('finish', '--run', run['id'], '--report', str(report))['agent_review']
         args = ['--run', run['id'], '--id', review['id']]
         entry = self.cli('review-read', *args)
@@ -94,7 +94,7 @@ class RuntimeTests(unittest.TestCase):
             self.assertTrue((bindings / 'projects/lab.json').exists())
             self.assertFalse((state / 'projects/lab.json').read_text().find('workspace') >= 0)
             self.assertFalse((original / 'runs' / run).exists())
-            report = state / 'report.md'; report.write_text('Готово')
+            report = state / 'report.md'; report.write_text('## Состояние результата\n\nГотово')
             self.cli(*prefix, 'finish', '--run', run, '--report', str(report))
             env = {**self.env, 'HERDR_PANE_ID': r['pane']}
             result = self.cli(*prefix, 'complete', 'task2', env=env)
@@ -174,7 +174,7 @@ class RuntimeTests(unittest.TestCase):
         self.create(); run = self.start()
         source = self.root / 'external/report.md'; source.parent.mkdir()
         artifact = source.parent / 'artifact with spaces.txt'; artifact.write_text('Полезный артефакт')
-        source.write_text('[Артефакт](<artifact with spaces.txt> "title")\n![image](artifact%20with%20spaces.txt#part)\n'
+        source.write_text('## Состояние результата\n\n[Артефакт](<artifact with spaces.txt> "title")\n![image](artifact%20with%20spaces.txt#part)\n'
                           '[ref]: <artifact with spaces.txt>\n[site](https://example.com/path)\n[anchor](#part)\n'
                           '`[code](relative.txt)`\n```md\n[code](relative.txt)\n```\n')
         self.cli('finish', '--run', run['id'], '--report', str(source))
