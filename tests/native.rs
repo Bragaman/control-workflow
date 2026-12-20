@@ -377,13 +377,14 @@ fn empty_herdr_ack_is_scoped_to_commands_without_result() {
 }
 
 #[test]
-fn installation_update_backup_and_skill_conflicts_are_preserved() {
+fn installation_update_preserves_state_and_skill_conflicts() {
     let temp = tempfile::tempdir().unwrap();
     let c = context(temp.path());
     let exe = env!("CARGO_BIN_EXE_control-workflow");
     let prefix = temp.path().join("program");
     let invoke = |binary: &Path, args: &[&str]| {
         Command::new(binary)
+            .env("HOME", temp.path())
             .arg("--state-root")
             .arg(&c.root)
             .arg("--bindings-root")
@@ -415,7 +416,8 @@ fn installation_update_backup_and_skill_conflicts_are_preserved() {
         String::from_utf8_lossy(&updated.stderr)
     );
     let output: Value = serde_json::from_slice(&updated.stdout).unwrap();
-    assert!(Path::new(output["backup"].as_str().unwrap()).is_dir());
+    assert!(output.get("backup").is_none());
+    assert!(temp.path().join(".local/bin/control-workflow").is_symlink());
     assert_eq!(
         std::fs::read_to_string(c.root.join("checkpoint.md")).unwrap(),
         "saved"

@@ -93,7 +93,8 @@ class PublicInstallTests(unittest.TestCase):
             self.assertTrue((destination / 'control-update' / 'SKILL.md').is_file())
             self.assertEqual(len(list(destination.iterdir())), 10)
         updated = json.loads(self.call(BINARY, 'install', '--prefix', prefix).stdout)
-        self.assertTrue(Path(updated['backup']).is_dir())
+        self.assertNotIn('backup', updated)
+        self.assertFalse(list(self.root.glob('.workflow-backup-*')))
         self.assertEqual(before, {str(p.relative_to(state)): p.read_bytes() for p in state.rglob('*') if p.is_file()})
         self.assertEqual(config_before, config.read_bytes())
         self.assertEqual(json.loads(self.call(script, *cli, 'environment').stdout)['build'], build)
@@ -101,6 +102,60 @@ class PublicInstallTests(unittest.TestCase):
             self.call(script, 'skills', '--destination', destination, '--action', 'check')
             self.call(script, 'skills', '--destination', destination, '--action', 'remove')
             self.assertEqual(list(destination.iterdir()), [])
+
+    def test_path_install_and_explicit_instances(self):
+        prefix = self.root / 'program'
+        link = self.root / ".local/bin/control-workflow"
+        package = self.root / 'package'
+        self.call(BINARY, 'package', '--prefix', package)
+        self.assertFalse(link.is_symlink())
+        install = [package / 'bin/control-workflow', 'install', '--prefix', prefix]
+        result = json.loads(self.call(*install).stdout)['path']
+        self.assertFalse(result['active'])
+        self.assertIn(str(link.parent), result['hint'])
+        self.assertEqual(link.resolve(), prefix / 'bin/control-workflow')
+        link.unlink()
+        link.symlink_to('../../program/bin/control-workflow')
+        self.env['PATH'] = str(link.parent) + os.pathsep + self.env['PATH']
+        self.assertTrue(json.loads(self.call(*install).stdout)['path']['active'])
+        self.assertEqual(os.readlink(link), '../../program/bin/control-workflow')
+        for instance in ('first', 'second'):
+            state = self.root / instance
+            config = self.root / (instance + '.json')
+            config.write_text('{}')
+            bindings = self.root / (instance + '-bindings')
+            selected = json.loads(self.call('control-workflow', '--state-root', state, '--config', config,
+                                            '--bindings-root', bindings, 'environment').stdout)
+            for key, path in [('program_root', prefix), ('state_root', state), ('config', config),
+                              ('bindings_root', bindings)]:
+                self.assertEqual(selected[key], str(path))
+        other = self.root / 'other'
+        self.call(BINARY, 'install', '--prefix', other, ok=False)
+        self.assertFalse(other.exists())
+        self.call(BINARY, 'install', '--prefix', other, '--no-path')
+        result = json.loads(self.call(BINARY, 'install', '--prefix', other, '--bin-dir', 'other bin').stdout)
+        self.assertFalse(result['path']['active'])
+        self.assertEqual(result['path']['resolved'], str(link))
+        self.assertEqual(Path(result['path']['link']).resolve(), other / 'bin/control-workflow')
+
+    def test_link_conflicts_precede_switch(self):
+        prefix = self.root / 'program'
+        link = self.root / 'bin/control-workflow'
+        link.parent.mkdir()
+        install = [BINARY, 'install', '--prefix', prefix, '--bin-dir', link.parent]
+        link.write_text('foreign')
+        self.call(*install, ok=False)
+        self.assertEqual(link.read_text(), 'foreign')
+        link.unlink()
+        link.symlink_to('absent')
+        self.call(*install, ok=False)
+        self.assertEqual(os.readlink(link), 'absent')
+        self.call(*install, '--no-path', ok=False)
+        self.call(BINARY, 'install', '--prefix', prefix, '--bin-dir', prefix / 'bin', ok=False)
+        state = self.root / 'protected'
+        self.call(BINARY, '--state-root', state, 'install', '--prefix', prefix, '--bin-dir', state, ok=False)
+        self.assertFalse(state.exists())
+        self.assertFalse(prefix.exists())
 
     def test_install_refuses_modified_or_unmanaged_files(self):
         prefix = self.root / 'program'
@@ -115,9 +170,10 @@ class PublicInstallTests(unittest.TestCase):
     def test_release_update_and_failures(self):
         prefix = self.root / 'program'
         package = self.root / 'package'
-        self.call(BINARY, 'install', '--prefix', prefix)
+        self.call(BINARY, 'install', '--prefix', prefix, '--bin-dir', 'custom')
+        self.env['PATH'] = str(self.root / 'custom') + os.pathsep + self.env['PATH']
         self.call(BINARY, 'package', '--prefix', package)
-        script = prefix / 'bin/control-workflow'
+        script = 'control-workflow'
         manifest = prefix / 'distribution-rust.json'
         old = json.loads(manifest.read_text()); version = old['version']; old['version'] = '0.0.0'
         manifest.write_text(json.dumps(old))
@@ -162,7 +218,9 @@ class PublicInstallTests(unittest.TestCase):
         self.assertEqual(json.loads(manifest.read_text())['version'], '0.0.0')
         updated = json.loads(self.call(script, *args).stdout)
         self.assertEqual(updated['status'], 'updated')
-        self.assertTrue(Path(updated['installation']['backup']).is_dir())
+        self.assertNotIn('backup', updated['installation'])
+        self.assertFalse(list(self.root.glob('.workflow-backup-*')))
+        self.assertFalse(list(self.root.glob('.workflow-stage-*')))
         self.assertEqual((state / 'checkpoint').read_text(), 'saved')
         self.assertEqual(config.read_text(), '{"schema_version":1}')
         self.assertEqual(json.loads(self.call(script, *args).stdout)['status'], 'unchanged')

@@ -1917,6 +1917,7 @@
   },
   {
     "name": "update",
+    "about": "Обновить этот prefix из GitHub без локальной копии, сохранив ссылки PATH",
     "options": [
       {
         "name": "version",
@@ -1946,6 +1947,7 @@
   },
   {
     "name": "install",
+    "about": "Установить программу без локальной копии старой версии и создать ссылку для PATH",
     "options": [
       {
         "default": null,
@@ -1958,6 +1960,28 @@
           "--prefix"
         ],
         "required": true
+      },
+      {
+        "name": "bin_dir",
+        "required": false,
+        "choices": null,
+        "multiple": false,
+        "integer": false,
+        "boolean": false,
+        "flags": ["--bin-dir"],
+        "help": "Каталог ссылки control-workflow (по умолчанию ~/.local/bin)",
+        "default": null
+      },
+      {
+        "name": "no_path",
+        "required": false,
+        "choices": null,
+        "multiple": false,
+        "integer": false,
+        "flags": ["--no-path"],
+        "help": "Установить только программу, без ссылки в PATH",
+        "boolean": true,
+        "default": false
       }
     ]
   },

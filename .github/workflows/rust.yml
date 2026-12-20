@@ -42,9 +42,9 @@ jobs:
       - name: Install from checkout
         run: |
           set -eu
-          "$GITHUB_WORKSPACE/scripts/install.sh" --prefix "$RUNNER_TEMP/source install"
-          "$GITHUB_WORKSPACE/scripts/install.sh" --prefix "$RUNNER_TEMP/source install"
-          test "$("$RUNNER_TEMP/source install/bin/control-workflow" --version)" = "$(target/release/control-workflow --version)"
+          "$GITHUB_WORKSPACE/scripts/install.sh" --prefix "$RUNNER_TEMP/source install" --bin-dir "$RUNNER_TEMP/source-bin"
+          "$GITHUB_WORKSPACE/scripts/install.sh" --prefix "$RUNNER_TEMP/source install" --bin-dir "$RUNNER_TEMP/source-bin"
+          test "$(PATH="$RUNNER_TEMP/source-bin:$PATH" control-workflow --version)" = "$(target/release/control-workflow --version)"
       - name: Validate release version
         if: startsWith(github.ref, 'refs/tags/v')
         env:
@@ -64,9 +64,9 @@ jobs:
           mkdir "$RUNNER_TEMP/unpacked"
           tar -xzf "$archive" -C "$RUNNER_TEMP/unpacked"
           python3 scripts/check_release.py --package "$RUNNER_TEMP/unpacked"
-          "$RUNNER_TEMP/unpacked/bin/control-workflow" install --prefix "$RUNNER_TEMP/verified"
-          "$RUNNER_TEMP/unpacked/bin/control-workflow" install --prefix "$RUNNER_TEMP/verified"
-          test "$("$RUNNER_TEMP/verified/bin/control-workflow" --version)" = "$(target/release/control-workflow --version)"
+          "$RUNNER_TEMP/unpacked/bin/control-workflow" install --prefix "$RUNNER_TEMP/verified" --bin-dir "$RUNNER_TEMP/verified-bin"
+          "$RUNNER_TEMP/unpacked/bin/control-workflow" install --prefix "$RUNNER_TEMP/verified" --bin-dir "$RUNNER_TEMP/verified-bin"
+          test "$(PATH="$RUNNER_TEMP/verified-bin:$PATH" control-workflow --version)" = "$(target/release/control-workflow --version)"
       - uses: actions/upload-artifact@v4
         with:
           name: native-${{ matrix.platform }}

@@ -9,6 +9,20 @@ import tomllib
 from pathlib import Path
 
 
+def check_version(tag=None):
+    cargo = tomllib.loads(Path('Cargo.toml').read_text())['package']['version']
+    if tag is None:
+        tag = 'v' + cargo
+    if not re.fullmatch(r'v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?', tag):
+        raise ValueError(f'Invalid release tag: {tag}')
+    version = tag[1:]
+    lock = tomllib.loads(Path('Cargo.lock').read_text())
+    versions = [p['version'] for p in lock['package'] if p['name'] == 'control-workflow']
+    if cargo != version or versions != [version]:
+        raise ValueError(f'Version mismatch: tag={version}, Cargo={cargo}, lock={versions}')
+    return tag
+
+
 def main():
     if sys.argv[1] == '--package':
         root = Path(sys.argv[2])
@@ -33,17 +47,12 @@ def main():
             raise ValueError('Package binary and manifest versions differ')
         print('Package manifest verified')
         return
-    tag = sys.argv[1]
-    if not re.fullmatch(r'v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-rc\.(0|[1-9]\d*))?', tag):
-        raise ValueError(f'Invalid release tag: {tag}')
+    tag = check_version(sys.argv[1])
     version = tag[1:]
-    cargo = tomllib.loads(Path('Cargo.toml').read_text())['package']['version']
-    lock = tomllib.loads(Path('Cargo.lock').read_text())
-    versions = [p['version'] for p in lock['package'] if p['name'] == 'control-workflow']
     binary = subprocess.check_output(['target/release/control-workflow', '--version'], text=True).strip()
     head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-    if cargo != version or versions != [version] or binary != f'control-workflow {version} (commit {head}, release)':
-        raise ValueError(f'Version mismatch: tag={version}, Cargo={cargo}, lock={versions}, binary={binary}')
+    if binary != f'control-workflow {version} (commit {head}, release)':
+        raise ValueError(f'Version mismatch: tag={version}, binary={binary}')
     print(f'Validated {tag}')
 
 

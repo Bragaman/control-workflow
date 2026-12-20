@@ -53,8 +53,24 @@ export CW_PROGRAM="$HOME/.local/share/control-workflow/program"
 Для сборки из исходников установите Rust 1.91.0 и linker платформы, затем из checkout:
 
 ```sh
-./scripts/install.sh --prefix "$HOME/.local/share/control-workflow/program"
+export CW_PROGRAM="$HOME/.local/share/control-workflow/program"
+./scripts/install.sh --prefix "$CW_PROGRAM"
 ```
+
+Оба способа создают ссылку `~/.local/bin/control-workflow` без sudo. Если
+`path.active` равен false, поставьте каталог первым в PATH. Например, для sh,
+bash и zsh выполните первую строку и при желании сохраните её в профиле оболочки.
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+command -v control-workflow
+control-workflow environment
+```
+
+Сверьте program_root с CW_PROGRAM до дальнейших команд. Чужой файл или ссылка
+остановят установку. Для второй программы передайте `--bin-dir DIR` и выберите
+этот каталог в PATH или используйте `--no-path` и полный путь. Старым выпускам
+без этих параметров нужен явный путь к бинарнику.
 
 ## 3. Подготовьте управляющего
 
@@ -71,9 +87,9 @@ cp "$CW_PROGRAM/examples/config-codex.json" "$CW_CONFIG"
 для новых запусков, выберите `hc-codex` в [настройках](settings.md) перед проверкой.
 
 ```sh
-"$CW_PROGRAM/bin/control-workflow" --config "$CW_CONFIG" doctor
-"$CW_PROGRAM/bin/control-workflow" --config "$CW_CONFIG" environment
-"$CW_PROGRAM/bin/control-workflow" skills --destination "$CW_MANAGER/.agents/skills"
+control-workflow --config "$CW_CONFIG" doctor
+control-workflow --config "$CW_CONFIG" environment
+control-workflow skills --destination "$CW_MANAGER/.agents/skills"
 ```
 
 Для Codex проверьте в выводе doctor поле `codex.found` и поле выбранного

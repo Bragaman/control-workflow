@@ -77,12 +77,21 @@ pub fn doctor(c: &Context) -> Result<Value> {
     Ok(v)
 }
 fn validate_manifest(root: &Path) -> Result<Value> {
-    let m = store::raw(&root.join("distribution-rust.json"))?;
+    let manifest = root.join("distribution-rust.json");
+    ensure!(
+        !manifest.is_symlink() && manifest.is_file(),
+        "Нет обычного файла manifest"
+    );
+    let m = store::raw(&manifest)?;
     ensure!(
         m["schema_version"] == 1 && m["implementation"] == "rust",
         "Каталог не принадлежит Rust-установщику"
     );
     let files = m["files"].as_object().ok_or_else(|| anyhow!("Нет files"))?;
+    ensure!(
+        files.contains_key("bin/control-workflow"),
+        "В manifest нет программы"
+    );
     for (name, hash) in files {
         let path = Path::new(name);
         ensure!(
@@ -126,23 +135,7 @@ fn validate_manifest(root: &Path) -> Result<Value> {
     walk(root, root, files)?;
     Ok(m)
 }
-pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
-    let requested = crate::config::absolute(prefix)?;
-    ensure!(!requested.is_symlink(), "prefix не должен быть symlink");
-    let target = location(&requested)?;
-    let source = location(env!("CARGO_MANIFEST_DIR"))?;
-    for protected in [&source, &c.program, &c.root, &c.bindings] {
-        ensure!(
-            !target.starts_with(protected) && !protected.starts_with(&target),
-            "prefix должен быть вне исходников, ресурсов, state и bindings"
-        );
-    }
-    if let Some(config) = &c.config {
-        ensure!(
-            !config.starts_with(&target),
-            "config находится внутри prefix"
-        );
-    }
+fn install_lock(target: &Path) -> Result<fs::File> {
     let parent = target.parent().ok_or_else(|| anyhow!("Неверный prefix"))?;
     fs::create_dir_all(parent)?;
     let lock_path = parent.join(format!(
@@ -159,12 +152,112 @@ pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
         unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
         "Другая установка уже выполняется"
     );
-    if target.exists() {
-        ensure!(!package, "Каталог пакета уже существует");
-        validate_manifest(&target)?;
+    Ok(lock)
+}
+
+fn protect_data(c: &Context, path: &Path) -> Result<()> {
+    for protected in [&c.root, &c.bindings].into_iter().chain(c.config.iter()) {
+        ensure!(
+            !path.starts_with(protected) && !protected.starts_with(path),
+            "Путь {} пересекается со state, bindings или config",
+            path.display()
+        );
     }
-    let parent = target.parent().ok_or_else(|| anyhow!("Неверный prefix"))?;
-    fs::create_dir_all(parent)?;
+    Ok(())
+}
+
+fn command_link(c: &Context, target: &Path, bin_dir: &str) -> Result<PathBuf> {
+    ensure!(!bin_dir.is_empty(), "Пустой --bin-dir");
+    let dir = location(bin_dir)?;
+    let link = dir.join("control-workflow");
+    protect_data(c, &link)?;
+    ensure!(
+        !link.starts_with(target) && !target.starts_with(&link),
+        "Ссылка должна быть вне prefix"
+    );
+    if link.is_symlink() || link.try_exists()? {
+        ensure!(
+            link.is_symlink() && location(&link)? == target.join("bin/control-workflow"),
+            "Чужой файл или ссылка: {}. Укажите другой --bin-dir или --no-path",
+            link.display()
+        );
+    }
+    fs::create_dir_all(dir)?;
+    Ok(link)
+}
+
+fn link_command(link: &Path, target: &Path) -> Result<Value> {
+    let binary = target.join("bin/control-workflow");
+    if !link.is_symlink() {
+        std::os::unix::fs::symlink(&binary, link)?;
+    }
+    ensure!(
+        fs::canonicalize(link)? == binary,
+        "Ссылка ведёт к другой программе"
+    );
+    let resolved = which("control-workflow");
+    let active = resolved
+        .as_ref()
+        .and_then(|p| fs::canonicalize(p).ok())
+        .as_ref()
+        == Some(&binary);
+    let mut result = json!({"link":link,"active":active,"resolved":resolved});
+    if !active {
+        let dir = link
+            .parent()
+            .unwrap()
+            .to_string_lossy()
+            .replace('\'', "'\\''");
+        result["hint"] = json!(format!("export PATH='{dir}':\"$PATH\""));
+    }
+    Ok(result)
+}
+
+pub fn install(c: &Context, args: &Value, package: bool) -> Result<Value> {
+    let prefix = s(args, "prefix");
+    ensure!(!prefix.is_empty(), "Пустой prefix");
+    let requested = crate::config::absolute(prefix)?;
+    ensure!(!requested.is_symlink(), "prefix не должен быть symlink");
+    let target = location(&requested)?;
+    protect_data(c, &target)?;
+    for protected in [&location(env!("CARGO_MANIFEST_DIR"))?, &c.program] {
+        ensure!(
+            !target.starts_with(protected) && !protected.starts_with(&target),
+            "prefix должен быть вне исходников и ресурсов"
+        );
+    }
+    let exe = fs::canonicalize(std::env::current_exe()?)?;
+    if exe.ends_with("bin/control-workflow") {
+        let root = exe.parent().unwrap().parent().unwrap();
+        ensure!(
+            !target.starts_with(root) && !root.starts_with(&target),
+            "Не запускайте install из заменяемого каталога"
+        );
+        if root.join("distribution-rust.json").try_exists()? {
+            validate_manifest(root)?;
+        }
+    }
+    let _lock = install_lock(&target)?;
+    let previous = if target.try_exists()? {
+        ensure!(!package, "Каталог пакета уже существует");
+        Some(validate_manifest(&target)?)
+    } else {
+        None
+    };
+    ensure!(
+        args["no_path"] != true || args["bin_dir"].is_null(),
+        "Выберите --no-path или --bin-dir"
+    );
+    let link = if package || args["no_path"] == true {
+        None
+    } else {
+        Some(command_link(
+            c,
+            &target,
+            args["bin_dir"].as_str().unwrap_or("~/.local/bin"),
+        )?)
+    };
+    let parent = target.parent().unwrap();
     let stage = tempfile::Builder::new()
         .prefix(".workflow-stage-")
         .tempdir_in(parent)?;
@@ -180,11 +273,7 @@ pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
         files[name] = json!(digest(bytes));
         Ok(())
     };
-    write(
-        "bin/control-workflow",
-        &fs::read(std::env::current_exe()?)?,
-        true,
-    )?;
+    write("bin/control-workflow", &fs::read(exe)?, true)?;
     for (name, text) in resources::FILES {
         write(name, text.as_bytes(), false)?;
     }
@@ -200,47 +289,73 @@ pub fn install(c: &Context, prefix: &str, package: bool) -> Result<Value> {
         &stage.path().join("distribution-rust.json"),
         &json!({"schema_version":1,"implementation":"rust","version":env!("CARGO_PKG_VERSION"),"build":build_info(),"files":files}),
     )?;
-    let backup = if target.exists() {
-        let temp = tempfile::Builder::new()
-            .prefix(".workflow-backup-")
-            .tempdir_in(parent)?;
-        let path = temp.path().to_path_buf();
-        temp.close()?;
-        Some(path)
-    } else {
-        None
-    };
-    let path = stage.keep();
-    switch_install(&path, &target, backup.as_deref(), |from, to| {
-        fs::rename(from, to)
-    })?;
-    Ok(
-        json!({"build":build_info(),"program_root":target,"files":files.as_object().unwrap().len(),"backup":backup,"state_copied":false}),
-    )
+    switch_install(stage, &target, previous.as_ref())?;
+    let mut result = json!({"build":build_info(),"program_root":target,"files":files.as_object().unwrap().len(),"state_copied":false});
+    if let Some(link) = link {
+        result["path"] = link_command(&link, &target).map_err(|e| anyhow!(
+            "Программа установлена в {}, ошибка ссылки {}: {e}. Повторите install с доступным --bin-dir",
+            target.display(), link.display()))?;
+    }
+    Ok(result)
 }
 
-// The same switch and recovery path is used by the installer and the failure test.
-fn switch_install<F>(
-    stage: &Path,
-    target: &Path,
-    backup: Option<&Path>,
-    mut rename: F,
-) -> Result<()>
-where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
-    if let Some(backup) = backup
-        && let Err(error) = rename(target, backup)
-    {
-        let _ = fs::remove_dir_all(stage);
-        return Err(error.into());
+// Exchange directories in one syscall. On error the old prefix is still live.
+// For a new prefix refuse even an empty directory created after the preflight.
+fn switch_install(stage: tempfile::TempDir, target: &Path, previous: Option<&Value>) -> Result<()> {
+    let replace = previous.is_some();
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let from = CString::new(stage.path().as_os_str().as_bytes())?;
+    let to = CString::new(target.as_os_str().as_bytes())?;
+    #[cfg(target_os = "linux")]
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            if replace {
+                libc::RENAME_EXCHANGE
+            } else {
+                libc::RENAME_NOREPLACE
+            },
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let rc = unsafe {
+        libc::renamex_np(
+            from.as_ptr(),
+            to.as_ptr(),
+            if replace {
+                libc::RENAME_SWAP
+            } else {
+                libc::RENAME_EXCL
+            },
+        )
+    };
+    if rc != 0 {
+        return Err(anyhow!(
+            "Не удалось атомарно переключить {}: {}. Проверьте права и поддержку файловой системы",
+            target.display(),
+            std::io::Error::last_os_error()
+        ));
     }
-    if let Err(error) = rename(stage, target) {
-        if let Some(backup) = backup {
-            rename(backup, target)?;
-        }
-        let _ = fs::remove_dir_all(stage);
-        return Err(error.into());
+    let path = stage.keep();
+    if let Some(expected) = previous {
+        // A writer outside our installer lock could have added data during staging.
+        ensure!(
+            !path.is_symlink() && validate_manifest(&path).is_ok_and(|m| m == *expected),
+            "Программа в {} уже заменена. Во время установки прежние файлы изменились или недоступны, проверьте {}",
+            target.display(),
+            path.display()
+        );
+        fs::remove_dir_all(&path).map_err(|e| {
+            anyhow!(
+                "Программа в {} уже заменена. Проверьте остатки в {}: {e}",
+                target.display(),
+                path.display()
+            )
+        })?;
     }
     Ok(())
 }
@@ -449,6 +564,7 @@ pub fn update(c: &Context, version: Option<&str>, check: bool) -> Result<Value> 
         exe == root.join("bin/control-workflow") && c.program == root,
         "Запустите установленный bin/control-workflow с его program-root"
     );
+    protect_data(c, root)?;
     let installed = validate_manifest(root)?;
     let current = installed["version"]
         .as_str()
@@ -500,32 +616,37 @@ pub fn update(c: &Context, version: Option<&str>, check: bool) -> Result<Value> 
         matches.len() == 1 && matches[0].0.len() == 64 && digest(&fs::read(&file)?) == matches[0].0,
         "Контрольная сумма поставки не совпала"
     );
-    let unpacked = temp.path().join("package");
-    fs::create_dir(&unpacked)?;
-    unpack_release(&file, &unpacked)?;
-    let manifest = validate_manifest(&unpacked)?;
+    // Older releases run an installer that retains backups. Switch the verified
+    // package here so downgrades follow the same rules as upgrades.
+    let unpacked = tempfile::Builder::new()
+        .prefix(".workflow-stage-")
+        .tempdir_in(parent)?;
+    unpack_release(&file, unpacked.path())?;
+    let manifest = validate_manifest(unpacked.path())?;
     ensure!(
         manifest["version"].as_str() == chosen.strip_prefix('v'),
         "Версия поставки не совпала с выбранной"
     );
-    let candidate = unpacked.join("bin/control-workflow");
-    fs::set_permissions(&candidate, fs::Permissions::from_mode(0o755))?;
-    let mut cmd = Command::new(candidate);
-    cmd.arg("--program-root")
-        .arg(&unpacked)
-        .arg("--state-root")
-        .arg(&c.root)
-        .arg("--bindings-root")
-        .arg(&c.bindings);
-    if let Some(config) = &c.config {
-        cmd.arg("--config").arg(config);
-    }
-    let (ok, out, err) = external::output(
-        cmd.arg("install").arg("--prefix").arg(root),
-        Duration::from_secs(120),
+    fs::set_permissions(
+        unpacked.path().join("bin/control-workflow"),
+        fs::Permissions::from_mode(0o755),
     )?;
-    ensure!(ok, "Ошибка установки: {} {}", out.trim(), err.trim());
-    let result: Value = serde_json::from_str(&out)?;
+    let (ok, out, err) = external::output(
+        Command::new(unpacked.path().join("bin/control-workflow")).arg("--version"),
+        Duration::from_secs(10),
+    )
+    .map_err(|e| anyhow!("Не удалось проверить запуск новой программы: {e}"))?;
+    ensure!(
+        ok && out.split_whitespace().nth(1) == chosen.strip_prefix('v'),
+        "Бинарник поставки не подтвердил версию {chosen}: {out} {err}"
+    );
+    let _lock = install_lock(root)?;
+    ensure!(
+        validate_manifest(root)? == installed,
+        "За время загрузки установка изменилась, повторите update"
+    );
+    switch_install(unpacked, root, Some(&installed))?;
+    let result = json!({"program_root":root,"build":manifest["build"],"files":manifest["files"].as_object().unwrap().len(),"state_copied":false});
     Ok(
         json!({"status":"updated","previous":current,"version":chosen,"platform":platform,"installation":result}),
     )
@@ -535,41 +656,26 @@ pub fn update(c: &Context, version: Option<&str>, check: bool) -> Result<Value> 
 mod update_tests {
     use super::*;
     #[test]
-    fn failed_switch_restores_previous_install_and_retry_succeeds() {
+    fn switch_preserves_conflicts_before_and_during_install() {
         let temp = tempfile::tempdir().unwrap();
         let target = temp.path().join("program");
-        let stage = temp.path().join("stage");
-        let backup = temp.path().join("backup");
-        let data = temp.path().join("state");
-        fs::create_dir(&target).unwrap();
-        fs::create_dir(&stage).unwrap();
-        fs::write(target.join("binary"), b"old").unwrap();
-        fs::write(stage.join("binary"), b"new").unwrap();
-        fs::write(&data, b"context").unwrap();
-        let mut calls = 0;
-        let failed = switch_install(&stage, &target, Some(&backup), |from, to| {
-            calls += 1;
-            if calls == 2 {
-                Err(std::io::Error::other("injected switch failure"))
-            } else {
-                fs::rename(from, to)
-            }
-        });
-        assert!(failed.is_err());
-        assert_eq!(calls, 3);
-        assert_eq!(fs::read(target.join("binary")).unwrap(), b"old");
-        assert_eq!(fs::read(&data).unwrap(), b"context");
-        assert!(!stage.exists());
-        assert!(!backup.exists());
-        fs::create_dir(&stage).unwrap();
-        fs::write(stage.join("binary"), b"new").unwrap();
-        switch_install(&stage, &target, Some(&backup), |from, to| {
-            fs::rename(from, to)
-        })
-        .unwrap();
+        fs::create_dir_all(target.join("bin")).unwrap();
+        fs::write(target.join("bin/control-workflow"), b"old").unwrap();
+        store::save_raw(&target.join("distribution-rust.json"),
+            &json!({"implementation":"rust","schema_version":1,"files":{"bin/control-workflow":digest(b"old")}})).unwrap();
+        let stage = tempfile::tempdir_in(temp.path()).unwrap();
+        let path = stage.path().to_owned();
+        assert!(switch_install(stage, &target, None).is_err());
+        assert!(!path.exists());
+        let previous = validate_manifest(&target).unwrap();
+        fs::write(target.join("personal"), b"keep").unwrap();
+        let stage = tempfile::tempdir_in(temp.path()).unwrap();
+        let path = stage.path().to_owned();
+        fs::write(path.join("binary"), b"new").unwrap();
+        let err = switch_install(stage, &target, Some(&previous)).unwrap_err();
+        assert!(err.to_string().contains(path.to_str().unwrap()));
+        assert_eq!(fs::read(path.join("personal")).unwrap(), b"keep");
         assert_eq!(fs::read(target.join("binary")).unwrap(), b"new");
-        assert_eq!(fs::read(backup.join("binary")).unwrap(), b"old");
-        assert_eq!(fs::read(&data).unwrap(), b"context");
     }
 
     #[test]

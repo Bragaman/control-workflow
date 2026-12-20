@@ -190,7 +190,7 @@ compact не обращается к удалённому Git: актуальн�
 control-workflow restore
 ```
 
-Здесь `control-workflow` — абсолютный путь программы с параметрами выбранного
+Здесь `control-workflow` — команда выбранной установки с параметрами
 state/config/bindings из [control-entry.md](control-entry.md). Предварительный
 просмотр без обращения к hc: `control-workflow restore --list`. Вывод содержит
 задачу, запуск, статусы, рабочий каталог, сохранённую сессию и место вкладки.

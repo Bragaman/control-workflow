@@ -217,7 +217,7 @@ impl Context {
             .get_one::<String>("herdr-session")
             .cloned()
             .or_else(|| machine["herdr_session"].as_str().map(str::to_owned));
-        let exe = env::current_exe()?;
+        let exe = fs::canonicalize(env::current_exe()?)?;
         let program = location(
             a.get_one::<String>("program-root")
                 .map(PathBuf::from)

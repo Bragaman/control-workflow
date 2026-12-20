@@ -54,7 +54,7 @@ control-workflow restore
 ## Ручной выбор Microsoft FreeHand
 
 Для отдельного нового запуска можно выбрать [Microsoft FreeHand](https://microsoft.github.io/FreeHand/).
-Здесь `control-workflow` означает абсолютный путь программы с параметрами вашего
+Здесь `control-workflow` означает проверенную команду из PATH или путь программы с параметрами вашего
 экземпляра, `NAME` — существующий профиль с явной GPT-моделью:
 
 ```sh

@@ -21,10 +21,16 @@ pub fn cli() -> Command {
     }
     for spec in registry() {
         let mut sub = Command::new(spec["name"].as_str().unwrap().to_owned());
+        if let Some(about) = spec["about"].as_str() {
+            sub = sub.about(about.to_owned());
+        }
         for option in spec["options"].as_array().unwrap() {
             let key = option["name"].as_str().unwrap();
             let flags = option["flags"].as_array().unwrap();
             let mut arg = Arg::new(key.to_owned());
+            if let Some(help) = option["help"].as_str() {
+                arg = arg.help(help.to_owned());
+            }
             if option["integer"] == true {
                 arg = arg.allow_hyphen_values(true);
             }

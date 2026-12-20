@@ -1,8 +1,11 @@
 # Команда и экземпляр панели
 
-Бери абсолютный путь bin/control-workflow и параметры state/config/bindings из assignment.md
-или выбранной пользователем установки. Из любого cwd вызывай
-`/absolute/path/program/bin/control-workflow`.
+Если в assignment.md указана команда, используй её целиком. Вручную можно
+вызывать `control-workflow` из PATH в любом каталоге. Сверь `command -v control-workflow`
+и `control-workflow environment` с выбранной установкой. Учитывай явный
+`--program-root` и CONTROL_WORKFLOW_PROGRAM, которые меняют выбор ресурсов.
+При нескольких установках или сомнениях вызывай нужный
+`/absolute/path/program/bin/control-workflow` с его параметрами.
 Установка и state — разные выборы; неизвестный экземпляр уточни
 до записи. Выбранные пути показывает `environment`.
 

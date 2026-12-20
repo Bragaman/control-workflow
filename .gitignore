@@ -1,7 +1,12 @@
 __pycache__/
 *.py[cod]
 .venv/
-.agents/
+/.agents/*
+!/.agents/skills/
+/.agents/skills/*
+!/.agents/skills/control-release/
+/.agents/skills/control-release/*
+!/.agents/skills/control-release/SKILL.md
 .claude/
 .codex/
 /state/

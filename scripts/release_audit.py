@@ -36,6 +36,7 @@ PUBLIC_DOCS = {'docs/guide/' + name for name in (
 ALLOWLIST |= {'scripts/agent-retro.py', 'tests/test_retro.py', 'src/review/changes.rs',
               'src/review/preflight.rs', 'tests/test_review_inputs.py'}
 ALLOWLIST |= {'tests/test_task_handoff.py', 'src/run_temp/macos.rs', 'tests/test_temp_slots.py'}
+ALLOWLIST |= {'.agents/skills/control-release/SKILL.md', 'scripts/release.py', 'tests/test_release.py'}
 ALLOWLIST |= PUBLIC_DOCS
 ALLOWLIST |= NATIVE_FILES
 ALLOWLIST |= {'mkdocs.yml', 'requirements-docs.txt', 'scripts/prepare_docs.py',
