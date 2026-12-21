@@ -1,8 +1,10 @@
 """Exercise hc disconnects and identity checks at the CLI and stdio MCP boundaries."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import unittest
+from unittest.mock import patch
 
 import test_control as fixture
 from mcp_client import Client
@@ -96,6 +98,23 @@ for line in sys.stdin:
     if 'error' not in reply: reply['result'] = result
     print(json.dumps(reply), flush=True)
 '''
+
+
+class InheritedEnvironmentTests(unittest.TestCase):
+    def test_terminal_t1_from_parent_does_not_affect_cleanup(self):
+        inherited = {'HC_TERMINAL_ID': 't1', 'HC_SESSION': 'real-session',
+                     'HC_SOCKET': '/nonexistent/real.sock',
+                     'HC_TERMINAL_SOCKET': '/nonexistent/terminal.sock',
+                     'HC_SCOPE': 'real-scope', 'HERDR_ENV': '1',
+                     'HERDR_PANE_ID': 'real-pane'}
+        with patch.dict(os.environ, inherited):
+            case = CoreTransportTests('test_freehand_desktop_and_lost_reply')
+            result = unittest.TestResult()
+            case.run(result)
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+            self.assertFalse(any(key.startswith('HC_') for key in case.env))
+            self.assertEqual(case.env['HERDR_ENV'], '')
+            self.assertEqual(os.environ['HC_TERMINAL_ID'], 't1')
 
 
 class CoreTransportTests(unittest.TestCase):

@@ -509,7 +509,7 @@ class ControlTests(unittest.TestCase):
         fake.write_text(FAKE_HERDR)
         fake.chmod(0o755)
         self.log = self.root / "herdr-calls.jsonl"
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('CONTROL_PLANE_', 'HERDR_'))}
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith(('CONTROL_PLANE_', 'HERDR_', 'HC_'))}
         test_config = self.root / 'test-config.json'
         test_profiles = {kind: {complexity: {'model': 'fixture-implementation' if kind == 'implementation' else 'fixture-analysis',
                         'reasoning_effort': 'high' if complexity == 'complex' and kind != 'implementation' else 'medium'}
