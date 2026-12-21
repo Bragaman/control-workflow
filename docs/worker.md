@@ -46,7 +46,9 @@ state.json, questions.json, progress.md и result.md, если они есть, 
 - Перед сохранением результата этапа, checkpoint, паузой или сдачей —
   [worker-result.md](worker-result.md). Артефакты сохраняй в каталоге запуска;
   краткое состояние — `progress --run RUN_ID --text 'Сделано; следующий шаг'`.
-- При вопросе, откладывании или продолжении blocked — [questions.md](questions.md);
+- До обязательного вопроса или запроса разрешения, при откладывании либо продолжении
+  blocked — [questions.md](questions.md): после асинхронного вопроса сохраняй
+  активный ход и жди ответ по этому протоколу;
   при исчезновении исполнителя или ошибке запуска — [recovery.md](recovery.md).
 - Перед finish при auto — [agent-review.md](agent-review.md): сразу после finish
   проведи независимое ревью свежим subagent до итогового ответа.
