@@ -195,6 +195,26 @@ fn end_attempt(phase: &mut Value, result: &Result<()>) {
     }
 }
 
+// A detached retry must check this before replacing the historical request.
+pub(crate) fn require_removal_allowed(c: &Context, r: &Value) -> Result<()> {
+    let request_path = c
+        .run_file(s(r, "id"))?
+        .with_file_name("completion-request.json");
+    let request = if request_path.exists() {
+        c.read(&request_path)?
+    } else {
+        Value::Null
+    };
+    ensure!(
+        r["worktree_cleanup"]["keep"] != true
+            && !(request["keep_worktree"] == true
+                && (request["run"].is_null() || request["run"] == r["id"])
+                && (request["task"].is_null() || request["task"] == r["task"])),
+        "Сохранено keep_worktree=true: требуется явное решение владельца о дальнейшей судьбе дерева; автоматическое удаление запрещено"
+    );
+    Ok(())
+}
+
 pub fn complete_code(
     c: &Context,
     t: &mut Value,
@@ -202,15 +222,27 @@ pub fn complete_code(
     message: Option<&str>,
 ) -> Result<()> {
     if r["worktree_cleanup"].is_null() {
-        publish_code(c, t, r, message)?;
+        // Beginning cleanup of a completed publication must never republish.
+        if r["git_completion"]["status"] == "completed" {
+            ensure!(
+                r["git_completion"]["git_mode"].as_str().unwrap_or("main")
+                    == t["git_mode"].as_str().unwrap_or("main"),
+                "Git-режим изменён после начала завершения"
+            );
+            ensure!(
+                publication_current(r)?,
+                "Сохранённая публикация изменилась; перед уборкой нужна сверка Git"
+            );
+        } else {
+            publish_code(c, t, r, message)?;
+        }
         crate::review::bind_publication(c, t, r)?;
         r["worktree_cleanup"] = json!({"status":"pending","submission":r["result_revision"],"review_policy":t["agent_review_policy"]});
     }
     if r["worktree_cleanup"]["status"] == "completed" {
         return remove_completed_worktrees(c, t, r);
     }
-    // Old keep/process policies do not override the current deletion policy.
-    r["worktree_cleanup"]["keep"] = json!(false);
+    require_removal_allowed(c, r)?;
     start_attempt(&mut r["worktree_cleanup"], json!({}));
     checkpoint(c, t, r)?;
     let result = remove_completed_worktrees(c, t, r);
@@ -274,6 +306,11 @@ fn complete_inner(c: &Context, t: &mut Value, r: &mut Value, message: &str) -> R
                 }
             );
             item["origin"] = json!(origin);
+            if origin {
+                item["origin_url_hash"] = json!(crate::review::digest(
+                    git(repo, &["remote", "get-url", "origin"], false)?.as_bytes()
+                ));
+            }
             item["main_branch"] = json!(base);
             items.push(item);
         }
@@ -508,6 +545,22 @@ pub fn publication_current(r: &Value) -> Result<bool> {
     {
         let wt = Path::new(s(item, "path"));
         let repo = Path::new(s(item, "repository"));
+        if item["published"] != true {
+            return Ok(false);
+        }
+        let origin = git(repo, &["remote"], false)?
+            .lines()
+            .any(|v| v == "origin");
+        if !item["origin"].is_boolean() || origin != (item["origin"] == true) {
+            return Ok(false);
+        }
+        if origin
+            && item["origin_url_hash"].is_string()
+            && crate::review::digest(git(repo, &["remote", "get-url", "origin"], false)?.as_bytes())
+                != s(item, "origin_url_hash")
+        {
+            return Ok(false);
+        }
         if wt.exists() {
             validate_worktree(item)?;
             if !git(wt, &["status", "--porcelain"], false)?.is_empty()
@@ -536,20 +589,40 @@ pub fn publication_current(r: &Value) -> Result<bool> {
         } else {
             s(item, "main_commit")
         };
-        if git(repo, &["rev-parse", &format!("refs/heads/{branch}")], false)? != head {
+        let local = git(repo, &["rev-parse", &format!("refs/heads/{branch}")], false)?;
+        let matches = |observed: &str| -> Result<bool> {
+            if observed == head {
+                return Ok(true);
+            }
+            // Only completed main publication may survive forward movement.
+            if item["mode"] != "merge_main" || head.is_empty() || observed.is_empty() {
+                return Ok(false);
+            }
+            if wt.exists() {
+                validate_index_flags(wt)?;
+            }
+            Ok(git(repo, &["merge-base", head, observed], false)? == head)
+        };
+        if !["merge_main", "push_branch"].contains(&s(item, "mode")) || !matches(&local)? {
             return Ok(false);
         }
-        if item["origin"] == true
-            && git(
+        if item["mode"] == "merge_main"
+            && git(repo, &["merge-base", s(item, "commit"), head], false)? != s(item, "commit")
+        {
+            return Ok(false);
+        }
+        if origin {
+            if s(item, "remote_commit") != head {
+                return Ok(false);
+            }
+            let remote = git(
                 repo,
                 &["ls-remote", "origin", &format!("refs/heads/{branch}")],
                 false,
-            )?
-            .split_whitespace()
-            .next()
-                != Some(head)
-        {
-            return Ok(false);
+            )?;
+            if !matches(remote.split_whitespace().next().unwrap_or(""))? {
+                return Ok(false);
+            }
         }
     }
     Ok(true)

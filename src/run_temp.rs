@@ -227,6 +227,29 @@ fn lock(file: &File, mode: libc::c_int) -> io::Result<bool> {
     }
 }
 
+/// Read-only proof covering every saved run, including old failed cleanup items.
+/// `existing` distinguishes absence from permission errors and substituted paths.
+pub(crate) fn task_data_absent(c: &Context, task: &Value, cleanup: &Value) -> Result<bool> {
+    let runs: Vec<_> = c
+        .runs()?
+        .into_iter()
+        .filter(|r| r["task"] == task["id"])
+        .collect();
+    for item in cleanup["items"].as_array().into_iter().flatten() {
+        ensure!(
+            runs.iter().any(|r| r["id"] == item["run"]),
+            "Не найден затронутый запуск временной уборки: {}",
+            item["run"]
+        );
+    }
+    for run in runs {
+        if RunTemp::for_saved_run(c, &run)?.existing()?.is_some() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub fn cleanup_task(c: &Context, task: &Value) -> Result<Value> {
     let mut items = Vec::new();
     for run in c.runs()?.into_iter().filter(|r| r["task"] == task["id"]) {

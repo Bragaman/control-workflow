@@ -253,10 +253,11 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
         ("temporary_cleanup", &r["temporary_cleanup"]),
     ] {
         let state = s(item, "status");
-        if ["pending", "running", "failed"].contains(&state)
+        if !(name == "temporary_cleanup" && r["completion_reconciled"] == true)
+            && ["pending", "running", "failed"].contains(&state)
             && !(name == "git_completion" && cancelled && state == "failed")
         {
-            blockers.push(json!({"source":name,"status":state,"detail":bounded(&item["error"])}));
+            blockers.push(json!({"source":name,"status":state,"detail":bounded(&json!(crate::completion_notice::stage_error(item)))}));
         }
     }
     if [
@@ -291,12 +292,13 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
     let request = &request_record;
     if ["pending", "running", "failed"].contains(&s(request, "status")) {
         // A completed cleanup of the same target supersedes a failed request.
-        let resolved = request["status"] == "failed"
-            && current
-            && t["status"] == status
-            && request["target_status"] == status
-            && ["done", "cancelled"].contains(&status)
-            && ["closed", "no_tab"].contains(&s(&r["cleanup"], "status"));
+        let resolved = r["completion_reconciled"] == true
+            || request["status"] == "failed"
+                && current
+                && t["status"] == status
+                && request["target_status"] == status
+                && ["done", "cancelled"].contains(&status)
+                && ["closed", "no_tab"].contains(&s(&r["cleanup"], "status"));
         if !resolved {
             blockers.push(json!({"source":"completion-request.json","status":request["status"],"detail":bounded(&request["error"]),"process_alive":r["completion_process_alive"]}));
         }
@@ -342,7 +344,7 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
         json!({"development":{"status":status,"result_ready":(["review", "done"].contains(&status)),"executor":"unknown"},"review":review,
         "acceptance":{"status":acceptance,"at":if acceptance == "accepted" { &t["accepted"]["at"] } else { &Value::Null }},
         "publication":{"status":publication,"current":"unknown","source":"git_completion (без проверки удалённой стороны)","limitation":if cancelled && ["failed", "pending", "running"].contains(&publication_recorded) { Some("Отмена не откатывает возможную частичную публикацию; см. полный журнал") } else { None }},
-        "cleanup":{"status":cleanup,"terminal_status":r["cleanup"]["status"]},"installation":{"status":"unknown"},"running_process":{"status":"unknown"},
+        "cleanup":{"status":cleanup,"terminal_status":r["cleanup"]["status"],"reconciled":r["completion_reconciled"]},"installation":{"status":"unknown"},"running_process":{"status":"unknown"},
         "blockers":blockers,"next_step":next,"observation":{"at":now(),"state_updated_at":r["updated_at"],"task_status":t["status"],"current_run":current,"source":"state.json, task и agent-review.json; локальная проверка актуальности снимка"},
         "details":{"run":format!("run {}",s(r,"id")),"review":format!("review-show --run {} --latest",s(r,"id")),"directory":c.run_file(s(r,"id"))?.parent()}}),
     )
@@ -624,6 +626,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
             let mut task = c.task(s(&r, "task"))?;
             if task["active_run"] == r["id"] {
                 crate::completion_notice::attach(c, &mut task);
+                r["completion_reconciled"] = task["completion_reconciled"].clone();
                 if !task["completion_problem"].is_null() {
                     r["completion_problem"] = task["completion_problem"].clone();
                 }

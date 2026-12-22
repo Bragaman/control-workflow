@@ -2148,6 +2148,9 @@ fn request_file(c: &Context, r: &Value) -> Result<PathBuf> {
         .with_file_name("completion-request.json"))
 }
 fn queue_completion(c: &Context, a: &Value, r: &Value) -> Result<Value> {
+    if a["status"] == "done" {
+        git::require_removal_allowed(c, r)?;
+    }
     let file = request_file(c, r)?;
     let token = uuid::Uuid::new_v4().simple().to_string();
     let mut request = json!({"token":token,"run":r["id"],"task":a["id"],"status":"pending","requested_at":now(),"by":a["by"],"note":a["note"],"target_status":a["status"],"commit_message":a["commit_message"]});
@@ -2272,7 +2275,14 @@ pub fn complete(c: &Context, a: &Value) -> Result<Value> {
         && r["pane"].is_string()
     {
         let file = request_file(c, r)?;
-        if (!file.exists() || !["pending", "running"].contains(&s(&c.read(&file)?, "status")))
+        let previous = if file.exists() {
+            c.read(&file)?
+        } else {
+            Value::Null
+        };
+        if r["worktree_cleanup"]["keep"] != true
+            && previous["keep_worktree"] != true
+            && !["pending", "running"].contains(&s(&previous, "status"))
             && let Err(save_error) = c.save(&file,&json!({"token":uuid::Uuid::new_v4().simple().to_string(),"run":r["id"],"task":a["id"],"status":"failed","target_status":a["status"],"by":a["by"],"note":a["note"],"commit_message":a["commit_message"],"requested_at":now(),"finished_at":now(),"error":e.to_string()})) {
                 eprintln!("Не удалось сохранить ошибку закрытия: {save_error:#}");
         }

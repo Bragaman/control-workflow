@@ -666,3 +666,59 @@ fn signaled_command_does_not_confirm_mutation_completion() {
     );
     assert!(result.unwrap_err().to_string().contains("сигналом"));
 }
+
+#[test]
+fn completed_main_publication_requires_confirmed_ancestry() {
+    use control_workflow::git::{git, publication_current};
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let remote = tmp.path().join("remote");
+    let wt = tmp.path().join("task");
+    std::fs::create_dir(&repo).unwrap();
+    std::fs::create_dir(&remote).unwrap();
+    let g = |args: &[&str]| git(&repo, args, false).unwrap();
+    g(&["init", "-b", "main"]);
+    g(&["config", "user.name", "Test"]);
+    g(&["config", "user.email", "test@example.com"]);
+    g(&["commit", "--allow-empty", "-m", "Initial"]);
+    let initial = g(&["rev-parse", "HEAD"]);
+    git(&remote, &["init", "--bare", "-b", "main"], false).unwrap();
+    g(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    g(&["worktree", "add", "-b", "task", wt.to_str().unwrap()]);
+    git(&wt, &["commit", "--allow-empty", "-m", "Task"], false).unwrap();
+    let commit = git(&wt, &["rev-parse", "HEAD"], false).unwrap();
+    g(&["merge", "--ff-only", "task"]);
+    g(&["push", "origin", "main"]);
+    let mut run = json!({"git_completion":{"status":"completed","repositories":[{
+        "repository":repo,"path":wt,"branch":"task","main_branch":"main",
+        "mode":"merge_main","origin":true,"origin_url_hash":review::digest(remote.to_str().unwrap().as_bytes()),
+        "commit":commit,"main_commit":commit,"remote_commit":commit,"published":true
+    }]}});
+    assert!(publication_current(&run).unwrap());
+    g(&["commit", "--allow-empty", "-m", "Later"]);
+    assert!(publication_current(&run).unwrap()); // Local branch can advance alone.
+    g(&["push", "origin", "main"]);
+    assert!(publication_current(&run).unwrap());
+    let confirmed = run.clone();
+    for (field, value) in [
+        ("published", json!(false)),
+        ("mode", json!("push_branch")),
+        ("origin", json!(false)),
+        ("remote_commit", json!(initial)),
+    ] {
+        run["git_completion"]["repositories"][0][field] = value;
+        assert!(!publication_current(&run).unwrap());
+        run = confirmed.clone();
+    }
+    run["git_completion"]["status"] = json!("failed");
+    assert!(!publication_current(&run).unwrap());
+    run = confirmed.clone();
+    g(&["push", "--force", "origin", &format!("{initial}:main")]);
+    assert!(!publication_current(&run).unwrap());
+    g(&["push", "origin", "main"]);
+    g(&["update-ref", "refs/heads/main", &initial]);
+    assert!(!publication_current(&run).unwrap());
+    g(&["update-ref", "refs/heads/main", &commit]);
+    git(&wt, &["commit", "--allow-empty", "-m", "Unreviewed"], false).unwrap();
+    assert!(!publication_current(&run).unwrap());
+}

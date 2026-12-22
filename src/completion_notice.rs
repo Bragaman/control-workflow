@@ -25,6 +25,26 @@ fn stages(r: &Value) -> Value {
         .collect()
 }
 
+pub(crate) fn stage_error(phase: &Value) -> String {
+    let mut details = Vec::new();
+    if let Some(error) = phase["error"].as_str() {
+        details.push(error.to_owned());
+    }
+    for item in phase["items"].as_array().into_iter().flatten() {
+        if item["status"] == "failed" {
+            details.push(format!(
+                "{}: {}",
+                s(item, "run"),
+                item["error"].as_str().unwrap_or("причина не сохранена")
+            ));
+        }
+    }
+    if details.is_empty() {
+        details.push("причина не сохранена; требуется сверка этапа".into());
+    }
+    details.join("; ")
+}
+
 fn errors(t: &Value, r: &Value) -> Vec<String> {
     let mut errors = STAGES
         .iter()
@@ -32,7 +52,7 @@ fn errors(t: &Value, r: &Value) -> Vec<String> {
             r[**name]["status"] == "failed"
                 && !(t["status"] == "cancelled" && **name == "git_completion")
         })
-        .map(|name| format!("{name}: {}", r[*name]["error"]))
+        .map(|name| format!("{name}: {}", stage_error(&r[*name])))
         .collect::<Vec<_>>();
     if let Some(error) = r["cleanup"]["desktop_layout_error"].as_str() {
         errors.push(format!("cleanup.desktop_layout: {error}"));
@@ -201,18 +221,20 @@ fn active(c: &Context, r: &Value) -> Result<Option<Value>> {
 }
 
 /// Never wait for Git/cleanup while showing status. Reconcile only with the lock.
-pub(crate) fn for_task(c: &Context, task: &str) -> Result<Option<Value>> {
+pub(crate) fn for_task(c: &Context, task: &str) -> Result<(Option<Value>, bool)> {
     let lock = c.try_lock()?;
     let t = c.task(task)?;
     let Some(run) = t["active_run"].as_str() else {
-        return Ok(None);
+        return Ok((None, false));
     };
-    let r = c.current(&t, run)?;
+    let mut r = c.current(&t, run)?;
     if lock.is_none() {
-        return active(c, &r);
+        return active(c, &r).map(|notice| (notice, false));
     }
     let request_path = c.run_file(run)?.with_file_name("completion-request.json");
-    let mut errors = errors(&t, &r);
+    let mut request_error = None;
+    let mut request_live = false;
+    let mut later_close = false;
     if request_path.exists() {
         let mut req = c.read(&request_path)?;
         // The current run's path binds legacy records; explicit mismatches are foreign.
@@ -227,28 +249,63 @@ pub(crate) fn for_task(c: &Context, task: &str) -> Result<Option<Value>> {
                 );
                 c.save(&request_path, &req)?;
             }
-            if ["failed", "interrupted"].contains(&s(&req, "status")) && !finished(&t, &r) {
-                errors.push(format!("completion-request: {}", req["error"]));
+            request_live = ["pending", "running"].contains(&s(&req, "status"));
+            if ["failed", "interrupted"].contains(&s(&req, "status")) {
+                request_error = Some(format!("completion-request: {}", req["error"]));
+                later_close = chrono::DateTime::parse_from_rfc3339(s(&r["cleanup"], "at"))
+                    .ok()
+                    .zip(chrono::DateTime::parse_from_rfc3339(s(&req, "finished_at")).ok())
+                    .is_some_and(|(closed, failed)| closed > failed);
             }
         }
     }
-    if !errors.is_empty() {
-        return save_problem(c, &t, &r, &errors.join("; "), None).map(Some);
+    // This is an observed view only. Never rewrite historical stages or requests.
+    let mut observation_error = None;
+    if !request_live
+        && ["done", "cancelled"].contains(&s(&t, "status"))
+        && ["closed", "no_tab"].contains(&s(&r["cleanup"], "status"))
+        && ((r["temporary_cleanup"].is_null() && later_close)
+            || (r["temporary_cleanup"]["status"] == "failed"
+                && r["temporary_cleanup"]["items"].is_array()))
+    {
+        match crate::run_temp::task_data_absent(c, &t, &r["temporary_cleanup"]) {
+            Ok(true) => r["temporary_cleanup"] = json!({"status":"completed"}),
+            Ok(false) => observation_error = Some("Временные данные ещё существуют; нужен явный повтор complete после проверки владельца".to_owned()),
+            Err(e) => observation_error = Some(format!("Отсутствие временных данных не подтверждено: {e:#}")),
+        }
     }
-    if finished(&t, &r) {
+    let mut errors = errors(&t, &r);
+    if let Some(error) = observation_error {
+        errors.push(error);
+    }
+    if !finished(&t, &r)
+        && let Some(error) = request_error
+    {
+        errors.push(error);
+    }
+    if !errors.is_empty() {
+        return save_problem(c, &t, &r, &errors.join("; "), None)
+            .map(|notice| (Some(notice), false));
+    }
+    if !request_live && finished(&t, &r) {
         resolve(c, &r)?;
-        return Ok(None);
+        return Ok((None, true));
     }
     if let Some(notice) = active(c, &r)? {
-        return save_problem(c, &t, &r, s(&notice, "error"), None).map(Some);
+        return save_problem(c, &t, &r, s(&notice, "error"), None)
+            .map(|notice| (Some(notice), false));
     }
-    Ok(None)
+    Ok((None, false))
 }
 
 pub(crate) fn attach(c: &Context, t: &mut Value) {
     match for_task(c, s(t, "id")) {
-        Ok(Some(notice)) => t["completion_problem"] = notice,
-        Ok(None) => {}
+        Ok((notice, confirmed)) => {
+            if let Some(notice) = notice {
+                t["completion_problem"] = notice;
+            }
+            t["completion_reconciled"] = json!(confirmed);
+        }
         Err(e) => {
             t["completion_problem"] = json!({"task":t["id"],"error":format!("Не удалось сверить закрытие: {e:#}"),"next":"Проверьте доступ к состоянию и уведомлениям; просмотр не повторяет завершение"})
         }

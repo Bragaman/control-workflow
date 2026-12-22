@@ -158,6 +158,26 @@ class CoreTransportTests(unittest.TestCase):
             {'hc_session': 'workers', 'freehand_executable': str(exe)}))
         return exe
 
+    def test_historical_keep_is_checked_before_detaching_hc_terminal(self):
+        self.cli('task-set', 'task1', '--agent-review-policy', 'manual')
+        run = self.wait_run(self.cli('start', 'task1')['run'])
+        report = self.root / 'report.md'
+        report.write_text('## Состояние результата\n\nReady for review')
+        self.cli('finish', '--run', run['id'], '--report', str(report))
+        directory = self.root / 'runs' / run['id']
+        request = directory / 'completion-request.json'
+        request.write_text(json.dumps(dict(task='task1', run=run['id'], status='failed', keep_worktree=True)))
+        before = request.read_bytes()
+        state_before = (directory / 'state.json').read_bytes()
+        terminal_before = (self.root / 'original.json').read_bytes()
+        self.env['HC_TERMINAL_ID'] = run['pane']
+        for _ in range(2):
+            result = self.cli('complete', 'task1', ok=False)
+            self.assertIn('keep_worktree', result['error'])
+            self.assertEqual(request.read_bytes(), before)
+            self.assertEqual((directory / 'state.json').read_bytes(), state_before)
+            self.assertEqual((self.root / 'original.json').read_bytes(), terminal_before)
+
     def test_freehand_desktop_and_lost_reply(self):
         exe = self.freehand_settings()
         exe.touch(mode=0o755)

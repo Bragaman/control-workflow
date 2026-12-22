@@ -483,6 +483,95 @@ class ControlTests(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), request)
         self.assertIn('completion_problem', self.cli('tasks')[0])
 
+    def test_reconcile_historical_close_and_absent_temporary_failure(self):
+        run = self.review()
+        self.cli('complete', 'task1')
+        directory = self.root / 'runs' / run['id']
+        path = directory / 'state.json'
+        original = json.loads(path.read_text())
+        request = directory / 'completion-request.json'
+        req = dict(status='failed', error='Historical close failure',
+                   finished_at='2026-01-01T10:00:00+00:00')
+        request.write_text(json.dumps(req))
+        calls = self.calls()
+        for temporary in (None, dict(status='failed', items=[
+                dict(run=run['id'], status='failed', error='Special object')])):
+            with self.subTest(temporary=temporary):
+                state = {**original, 'temporary_cleanup': temporary,
+                         'cleanup': dict(status='closed', at='2026-01-01T13:00:23+03:00')}
+                path.write_text(json.dumps(state))
+                before = path.read_bytes()
+                for _ in range(2):
+                    self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+                    compact = self.cli('run', run['id'], '--compact')
+                    self.assertTrue(compact['result_summary']['cleanup']['reconciled'])
+                    self.assertFalse(any(b['source'] in ('temporary_cleanup', 'completion-request.json')
+                                         for b in compact['result_summary']['blockers']))
+                    self.assertEqual(path.read_bytes(), before)
+                    self.assertEqual(json.loads(request.read_text()), req)
+                self.assertEqual(self.calls(), calls)
+
+    def test_reconcile_keeps_partial_temporary_failure_and_reports_item(self):
+        run = self.review()
+        self.cli('complete', 'task1')
+        directory = self.root / 'runs' / run['id']
+        path = directory / 'state.json'
+        state = json.loads(path.read_text())
+        state['temporary_cleanup'] = dict(status='failed', items=[
+            dict(run=run['id'], status='failed', error='Special object remains')])
+        path.write_text(json.dumps(state))
+        base = self.root / 'workflow-temp'
+        base.mkdir(mode=0o700, exist_ok=True)
+        payload = base / run['id']
+        payload.mkdir(mode=0o700)
+        for _ in range(2):
+            problem = self.cli('show', 'tasks', 'task1')['completion_problem']
+            self.assertIn('Special object remains', problem['error'])
+            self.assertNotIn('temporary_cleanup: null', problem['error'])
+            compact = self.cli('run', run['id'], '--compact')['result_summary']
+            detail = next(b['detail'] for b in compact['blockers'] if b['source'] == 'temporary_cleanup')
+            self.assertIn('Special object remains', detail)
+            self.assertTrue(payload.is_dir())
+
+    def test_reconciliation_requires_later_close_all_runs_and_no_live_request(self):
+        run = self.review()
+        self.cli('complete', 'task1')
+        directory = self.root / 'runs' / run['id']
+        path = directory / 'state.json'
+        original = json.loads(path.read_text())
+        state = {**original, 'temporary_cleanup': None,
+                 'cleanup': dict(status='closed', at='2026-01-01T10:00:00Z')}
+        path.write_text(json.dumps(state))
+        request = directory / 'completion-request.json'
+        for date in ('2026-01-01T10:00:00Z', '2026-01-01T10:00:01Z', 'invalid'):
+            request.write_text(json.dumps(dict(status='failed', error='Still unverified', finished_at=date)))
+            self.assertIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        state['temporary_cleanup'] = dict(status='failed', items=[
+            dict(run=run['id'], status='failed', error='Special file')])
+        path.write_text(json.dumps(state))
+        request.write_text(json.dumps(dict(status='running', pid=os.getpid())))
+        self.assertIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        request.unlink()
+        # A previous run's remaining directory blocks reconciliation too.
+        previous = directory.with_name('run-previous')
+        previous.mkdir()
+        (previous / 'state.json').write_text(json.dumps({**original, 'id': 'run-previous'}))
+        base = self.root / 'workflow-temp'
+        base.mkdir(mode=0o700, exist_ok=True)
+        payload = base / 'run-previous'
+        payload.mkdir(mode=0o700)
+        self.assertIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        payload.rmdir()
+        self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+        # Invalid ownership/access to the base must not be reported as absence.
+        base.chmod(0o000)
+        try:
+            problem = self.cli('show', 'tasks', 'task1')['completion_problem']
+            self.assertIn('не подтверждено', problem['error'])
+        finally:
+            base.chmod(0o700)
+        self.assertNotIn('completion_problem', self.cli('show', 'tasks', 'task1'))
+
     def test_completion_notice_write_failure_keeps_original_operation_result(self):
         run = self.review()
         notice_path = self.root / 'notifications' / ('notice-completion-' + run['id'] + '.json')
@@ -4117,6 +4206,86 @@ class ControlTests(unittest.TestCase):
         self.cli("complete", "task1")
         self.assertFalse(wt.exists())
         self.assertEqual(self.git(repo, "rev-parse", "HEAD"), commit)
+
+    def test_completed_publication_cleanup_after_main_advances(self):
+        repo, wt, run = self.code_review(remote=True, git_mode='main')
+        failure = self.fail_worktree_remove(wt)
+        result = self.cli('complete', 'task1', '--commit-message', 'Save changes', ok=False)
+        publication = result['git_completion']
+        (repo / 'later.txt').write_text('Later work')
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-m', 'Advance main')
+        self.git(repo, 'push', 'origin', 'main')
+        head = self.git(repo, 'rev-parse', 'HEAD')
+        failure.unlink()
+        # A retry must not push, even if a hook now refuses publication.
+        hook = self.root / 'origin.git/hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        result = self.cli('complete', 'task1')
+        observed = result['git_completion']
+        observed['repositories'][0].pop('removed')
+        self.assertEqual(observed, publication)
+        self.assertEqual(self.git(repo, 'rev-parse', 'HEAD'), head)
+        self.assertFalse(wt.exists())
+        self.cli('complete', 'task1')
+
+    def test_completed_publication_without_cleanup_does_not_push_again(self):
+        repo, wt, run = self.code_review(remote=True, git_mode='main')
+        self.fail_worktree_remove(wt)
+        publication = self.cli('complete', 'task1', '--commit-message', 'Save changes', ok=False)['git_completion']
+        path = self.root / 'runs' / run['id'] / 'state.json'
+        state = json.loads(path.read_text())
+        state.pop('worktree_cleanup')
+        path.write_text(json.dumps(state))
+        (repo / 'later.txt').write_text('Later')
+        self.git(repo, 'add', '.')
+        self.git(repo, 'commit', '-m', 'Advance main')
+        self.git(repo, 'push', 'origin', 'main')
+        hook = self.root / 'origin.git/hooks/pre-receive'
+        hook.write_text('#!/bin/sh\nexit 1\n')
+        hook.chmod(0o755)
+        result = self.cli('complete', 'task1', ok=False)
+        self.assertEqual(result['git_completion'], publication)
+        self.assertEqual(result['worktree_cleanup']['status'], 'failed')
+        self.assertTrue(wt.exists())
+
+    def test_historical_keep_worktree_blocks_retry(self):
+        repo, wt, run = self.code_review()
+        failure = self.fail_worktree_remove(wt)
+        self.cli('complete', 'task1', '--commit-message', 'Save changes', ok=False)
+        failure.unlink()
+        directory = self.root / 'runs' / run['id']
+        (directory / 'completion-request.json').write_text(json.dumps(dict(
+            task='task1', run=run['id'], status='failed', keep_worktree=True)))
+        result = self.cli('complete', 'task1', ok=False)
+        self.assertIn('keep_worktree', result['error'])
+        self.assertTrue(wt.exists())
+
+    def test_historical_keep_is_checked_before_detaching_own_pane(self):
+        repo, wt, run = self.code_review()
+        failure = self.fail_worktree_remove(wt)
+        self.cli('complete', 'task1', '--commit-message', 'Save changes', ok=False)
+        failure.unlink()
+        directory = self.root / 'runs' / run['id']
+        request = directory / 'completion-request.json'
+        self.env['HERDR_PANE_ID'] = run['pane']
+        for source in ('request', 'cleanup'):
+            with self.subTest(source=source):
+                state_path = directory / 'state.json'
+                state = json.loads(state_path.read_text())
+                state['worktree_cleanup']['keep'] = source == 'cleanup'
+                state_path.write_text(json.dumps(state))
+                request.write_text(json.dumps(dict(task='task1', run=run['id'], status='failed',
+                                                   keep_worktree=source == 'request')))
+                original = request.read_bytes()
+                state_before = state_path.read_bytes()
+                for _ in range(2):
+                    result = self.cli('complete', 'task1', ok=False)
+                    self.assertIn('keep_worktree', result['error'])
+                    self.assertEqual(request.read_bytes(), original)
+                    self.assertEqual(state_path.read_bytes(), state_before)
+                    self.assertTrue(wt.exists())
 
     def test_complete_secret_settings_are_never_staged(self):
         repo, wt, r = self.code_review()
