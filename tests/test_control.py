@@ -678,6 +678,43 @@ class ControlTests(unittest.TestCase):
         self.cli("review-conclude", "--run", r["id"], "--id", a["id"], "--actor", "tester", "--result", str(verdict))
         return r, a
 
+    def test_replace_dependency_preserves_legacy_task(self):
+        for key in ('old', 'keep', 'new'):
+            self.create(key)
+        self.cli('task-set', 'old', '--status', 'cancelled')
+        task = self.create('task1', '--depends', 'old', '--depends', 'keep')
+        for key in ('profile', 'profile_source'):
+            task.pop(key, None)
+        task['model'] = 'legacy'
+        path = self.root / 'tasks/task1.json'
+        path.write_text(json.dumps({k: v for k, v in task.items() if k != 'repositories'}))
+        args = ('task-set', 'task1', '--replace-dependency', 'old=new')
+        changed = self.cli(*args)
+        self.assertEqual(changed, dict(task, depends=['new', 'keep'], updated_at=changed['updated_at']))
+        self.assertEqual(json.loads(path.read_text()), {k: v for k, v in changed.items() if k != 'repositories'})
+        self.assertEqual(self.cli('show', 'tasks', 'task1')['depends'], ['new', 'keep'])
+        before = path.read_bytes()
+        self.cli(*args, ok=False)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_replace_dependency_rejects_invalid_changes_without_writing(self):
+        self.create('old')
+        self.create('task1', '--depends', 'old')
+        self.create('child', '--depends', 'task1')
+        self.create('leaf', '--depends', 'child')
+        self.create('new')
+        path = self.root / 'tasks/task1.json'
+        before = path.read_bytes()
+        for pair in ('old=task1', 'old=leaf', 'old=missing', 'old=../bad', 'old=old', 'old', 'wrong=new'):
+            self.cli('task-set', 'task1', '--replace-dependency', pair, ok=False)
+        self.cli('task-set', 'task1', '--replace-dependency', 'old=new', '--status', 'ready', ok=False)
+        self.assertEqual(path.read_bytes(), before)
+        for status in ('running', 'blocked', 'review', 'backlog'):
+            path.write_text(json.dumps(dict(json.loads(before), status=status, active_run='run-active')))
+            active = path.read_bytes()
+            self.cli('task-set', 'task1', '--replace-dependency', 'old=new', ok=False)
+            self.assertEqual(path.read_bytes(), active)
+
     def test_compact_output_preserves_full_records(self):
         short = self.create('task1', '--compact')
         full = self.cli('show', 'tasks', 'task1')

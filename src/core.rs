@@ -416,6 +416,38 @@ pub fn execute(c: &Context, name: &str, a: &Value) -> Result<Value> {
         }
     }
 }
+fn replace_dependency(c: &Context, t: &mut Value, pair: &str) -> Result<()> {
+    ensure!(
+        matches!(s(t, "status"), "backlog" | "ready") && t["active_run"].is_null(),
+        "Заменить зависимость можно только в очереди без активного запуска"
+    );
+    let (old, new) = pair
+        .split_once('=')
+        .ok_or_else(|| anyhow::anyhow!("Укажите --replace-dependency OLD=NEW"))?;
+    store::ident(old)?;
+    store::ident(new)?;
+    let mut deps: Vec<String> = serde_json::from_value(t["depends"].clone())?;
+    ensure!(
+        deps.iter().filter(|d| *d == old).count() == 1 && !deps.iter().any(|d| d == new),
+        "Ожидается одна зависимость {old} и ни одной {new}"
+    );
+    let mut pending = vec![new.to_owned()];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(dep) = pending.pop() {
+        ensure!(dep != s(t, "id"), "Циклическая зависимость через {new}");
+        if seen.insert(dep.clone()) {
+            pending.extend(strings(&c.task(&dep)?["depends"]));
+        }
+    }
+    for dep in &mut deps {
+        if dep == old {
+            *dep = new.to_owned();
+        }
+    }
+    t["depends"] = json!(deps);
+    Ok(())
+}
+
 fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
     let id = s(a, "id");
     match name {
@@ -500,6 +532,18 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
         }
         "task-set" => {
             let mut t = c.task(id)?;
+            if let Some(pair) = a["replace_dependency"].as_str() {
+                ensure!(
+                    a.as_object().unwrap().iter().all(|(k, v)| v.is_null()
+                        || matches!(k.as_str(), "id" | "compact" | "replace_dependency")),
+                    "Замену зависимости выполняйте отдельно от остальных изменений"
+                );
+                // Legacy records must keep their original model and profile fields.
+                replace_dependency(c, &mut t, pair)?;
+                t["updated_at"] = json!(now());
+                c.save(&c.path("tasks", id)?, &t)?;
+                return Ok(task_response(t, a["compact"] == true));
+            }
             let was_review = t["status"] == "review";
             ensure!(
                 !["running", "blocked"].contains(&s(&t, "status")),
