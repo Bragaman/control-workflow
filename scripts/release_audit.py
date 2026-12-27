@@ -13,7 +13,7 @@ DOCS = ('worker', 'worker-operations', 'worker-result', 'planning', 'control-ent
         'agent-review', 'install', 'architecture', 'compatibility', 'questions', 'task-profile',
         'model-policy', 'schedules')
 SKILLS = ('list', 'project', 'task', 'start', 'review', 'complete', 'git-publish', 'memory', 'sync', 'update')
-ALLOWLIST = ({'README.md', 'CHANGELOG.md', 'AGENTS.md', 'CLAUDE.md', 'LICENSE', '.gitignore',
+ALLOWLIST = ({'README.md', 'README.ru.md', 'CHANGELOG.md', 'AGENTS.md', 'CLAUDE.md', 'LICENSE', '.gitignore',
               'config/defaults.json', 'config/model-policy.json',
               'pyproject.toml', 'requirements-dev.txt', 'scripts/check.sh', 'scripts/check_release.py', 'scripts/install.sh',
               'examples/config-codex.json', 'examples/config-claude.json',
@@ -37,7 +37,16 @@ ALLOWLIST |= {'scripts/agent-retro.py', 'tests/test_retro.py', 'src/review/chang
               'src/review/preflight.rs', 'tests/test_review_inputs.py'}
 ALLOWLIST |= {'tests/test_task_handoff.py', 'src/run_temp/macos.rs', 'tests/test_temp_slots.py'}
 ALLOWLIST |= {'.agents/skills/control-release/SKILL.md', 'scripts/release.py', 'tests/test_release.py'}
-ALLOWLIST |= PUBLIC_DOCS
+# Only reviewed frames may enter the package and Git history, even with --write-manifest.
+DEMO_HASHES = {
+    'docs/guide/assets/workflow.gif': {
+        '328adfd3cf8ad380e86f068ce610fe56beb3747948eaecdaa34fa120362b9a1c',
+    },
+    'docs/guide/assets/workflow.ru.gif': {
+        '19c1c95ced0b61592451c05fd8fb89787dd41f2dcb124b3cdf969922eb291347',
+    },
+}
+ALLOWLIST |= PUBLIC_DOCS | DEMO_HASHES.keys()
 ALLOWLIST |= NATIVE_FILES
 ALLOWLIST |= {'mkdocs.yml', 'requirements-docs.txt', 'scripts/prepare_docs.py',
               '.github/workflows/docs.yml'}
@@ -55,7 +64,9 @@ PRIVATE = re.compile(r'/home/(?:dm|[a-z][a-z0-9_-]*)/|run-[a-f0-9]{12}|'
 
 
 def inspect(name, data):
-    if PRIVATE.search(data.decode('utf-8')):
+    if name in DEMO_HASHES and hashlib.sha256(data).hexdigest() not in DEMO_HASHES[name]:
+        raise ValueError('Непроверенная анимация: ' + name)
+    if PRIVATE.search(data.decode('latin-1' if name in DEMO_HASHES else 'utf-8')):
         raise ValueError('Признак личных данных/секрета: ' + name)
 
 

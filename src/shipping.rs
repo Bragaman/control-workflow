@@ -283,6 +283,17 @@ pub fn install(c: &Context, args: &Value, package: bool) -> Result<Value> {
         false,
     )?;
     write("README.md", include_bytes!("../README.md"), false)?;
+    write("README.ru.md", include_bytes!("../README.ru.md"), false)?;
+    write(
+        "docs/guide/assets/workflow.gif",
+        include_bytes!("../docs/guide/assets/workflow.gif"),
+        false,
+    )?;
+    write(
+        "docs/guide/assets/workflow.ru.gif",
+        include_bytes!("../docs/guide/assets/workflow.ru.gif"),
+        false,
+    )?;
     write("CHANGELOG.md", include_bytes!("../CHANGELOG.md"), false)?;
     write("LICENSE", include_bytes!("../LICENSE"), false)?;
     store::save_raw(

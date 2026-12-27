@@ -68,6 +68,9 @@ class PublicInstallTests(unittest.TestCase):
         prefix = self.root / 'программа с пробелами'
         installed = json.loads(self.call(BINARY, 'install', '--prefix', prefix).stdout)
         self.assertFalse(installed['state_copied'])
+        for name in ('README.md', 'README.ru.md',
+                     'docs/guide/assets/workflow.gif', 'docs/guide/assets/workflow.ru.gif'):
+            self.assertEqual((prefix / name).read_bytes(), (ROOT / name).read_bytes())
         build = installed['build']
         self.assertEqual(json.loads((prefix / 'distribution-rust.json').read_text())['build'], build)
         self.assertIn(build['source'], ('checkout', 'release', 'unknown'))

@@ -13,7 +13,7 @@ def main():
         shutil.rmtree(destination)
     manifest = json.loads((ROOT / 'distribution.json').read_text())['files']
     for name in sorted(manifest):
-        if name not in ('README.md', 'LICENSE') and not name.startswith(
+        if name not in ('README.md', 'README.ru.md', 'LICENSE') and not name.startswith(
             ('docs/guide/',)
         ):
             continue

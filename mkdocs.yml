@@ -49,7 +49,8 @@ validation:
     anchors: warn
     unrecognized_links: warn
 nav:
-  - Обзор: README.md
+  - English: README.md
+  - Русский: README.ru.md
   - Установка: docs/guide/installation.md
   - Первая задача: docs/guide/first-task.md
   - Работа с задачами: docs/guide/workflow.md
