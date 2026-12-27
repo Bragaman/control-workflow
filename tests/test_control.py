@@ -328,8 +328,12 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.cli('tasks'), [])
 
     def test_finish_requires_state_section_before_any_submission_write(self):
+        import fcntl
         self.create('task1', '--agent-review-policy', 'auto')
         run = self.start()
+        # start() sees running before the launcher finishes saving the task timestamp.
+        with (self.root / '.control.lock').open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
         directory = self.root / 'runs' / run['id']
         report = self.root / 'submission.md'
         def saved():
@@ -1057,7 +1061,7 @@ class ControlTests(unittest.TestCase):
         b = out["agent_review"]
         self.assertEqual(b["status"], "pending")
         self.assertNotEqual(a["id"], b["id"])
-        self.assertEqual(out["handoff"]["automatic_returns_remaining"], 3)
+        self.assertEqual(out["handoff"]["automatic_returns_remaining"], 5)
         changing.write_text("changed again")
         files = self.cli("review-read", "--run", r["id"], "--id", b["id"], "--section", "files")
         self.assertIn(str(stable), files)
@@ -1068,7 +1072,7 @@ class ControlTests(unittest.TestCase):
 
     def test_agent_review_reservations_limit_without_delivery_ack(self):
         r, a = self.agent_review_changes()
-        for cycle in range(3):
+        for cycle in range(5):
             self.cli("review-feedback", "--run", r["id"], "--id", a["id"])
             self.cli("review-feedback", "--run", r["id"], "--id", a["id"])
             report = self.root / "same.md"
@@ -1115,13 +1119,14 @@ class ControlTests(unittest.TestCase):
         self.create('task1', '--agent-review-policy', 'auto')
         old = self.start()
         initial = self.root / 'initial-review.md'; initial.write_text('## Состояние результата\n\nInitial submission')
-        first = self.cli('finish', '--run', old['id'], '--report', str(initial))['agent_review']
-        self.cli('review-claim', '--run', old['id'], '--id', first['id'], '--actor', 'reviewer1')
-        first_verdict = self.root / 'first-verdict.json'
-        first_verdict.write_text(json.dumps(dict(version=first['version'], status='changes_requested', conclusion='Fix',
-                                                 findings=['Fix once'], suggestions=[], evidence=['Reproduced'], limitations=[])))
-        self.cli('review-conclude', '--run', old['id'], '--id', first['id'], '--actor', 'reviewer1', '--result', str(first_verdict))
-        self.cli('review-feedback', '--run', old['id'], '--id', first['id'])
+        for cycle in range(3):
+            first = self.cli('finish', '--run', old['id'], '--report', str(initial))['agent_review']
+            self.cli('review-claim', '--run', old['id'], '--id', first['id'], '--actor', f'old-{cycle}')
+            first_verdict = self.root / 'first-verdict.json'
+            first_verdict.write_text(json.dumps(dict(version=first['version'], status='changes_requested', conclusion='Fix',
+                                                     findings=['Fix once'], suggestions=[], evidence=['Reproduced'], limitations=[])))
+            self.cli('review-conclude', '--run', old['id'], '--id', first['id'], '--actor', f'old-{cycle}', '--result', str(first_verdict))
+            self.cli('review-feedback', '--run', old['id'], '--id', first['id'])
         self.cli('interrupt', 'task1', '--reason', 'executor disappeared')
         current = self.start()
         report = self.root / 'continued.md'; report.write_text('## Состояние результата\n\nFixed')
@@ -1367,7 +1372,8 @@ class ControlTests(unittest.TestCase):
         old["feedback_message"] = "task1: Старые подготовленные замечания"
         Path(a["snapshot"]).write_text(json.dumps(frozen))
         (directory / "agent-review.json").write_text(json.dumps(history))
-        reply = self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--delivered")
+        reply = self.cli("review-feedback", "--run", r["id"], "--id", a["id"], "--delivered", "--user-requested")
+        self.assertNotEqual(reply.get("feedback_user_requested"), True)
         self.assertTrue(reply["feedback_migrated"])
         self.assertEqual(reply["feedback_message"], old["feedback_message"])
         self.assertEqual(self.cli("show", "tasks", "task1")["status"], "running")
@@ -1392,7 +1398,7 @@ class ControlTests(unittest.TestCase):
                                            findings=['Fix again'], suggestions=[], evidence=['Reproduced'], limitations=[])))
         result = self.cli('review-conclude', '--run', current['id'], '--id', attempt['id'], '--actor', 'reviewer2', '--result', str(verdict))
         self.assertEqual(result['handoff']['action'], 'fix_findings')
-        self.assertEqual(result['handoff']['automatic_returns_remaining'], 2)
+        self.assertEqual(result['handoff']['automatic_returns_remaining'], 4)
 
     def test_agent_review_repairs_partial_run_task_write(self):
         r, a = self.agent_review_changes()
@@ -1416,11 +1422,11 @@ class ControlTests(unittest.TestCase):
             result.write_text(json.dumps(dict(version=a["version"], status=status,
                 conclusion="Проверено", findings=findings, suggestions=[], evidence=["Самостоятельная проверка"], limitations=[])))
             return self.cli("review-conclude", "--run", r["id"], "--id", a["id"], "--actor", "agent1", "--result", str(result))
-        for cycle in range(4):
+        for cycle in range(6):
             self.cli("review-claim", "--run", r["id"], "--id", a["id"], "--actor", "agent1")
             self.cli("review-claim", "--run", r["id"], "--id", a["id"], "--actor", "other", ok=False)
             conclude("changes_requested", ["Исправить критерий"])
-            if cycle == 3:
+            if cycle == 5:
                 self.cli("review-feedback", "--run", r["id"], "--id", a["id"], ok=False)
                 break
             msg = self.cli("review-feedback", "--run", r["id"], "--id", a["id"])
@@ -1942,7 +1948,7 @@ class ControlTests(unittest.TestCase):
         self.create('task1', '--agent-review-policy', 'auto')
         r = self.start()
         report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nReview this')
-        for cycle in range(4):
+        for cycle in range(7):
             a = self.cli('finish', '--run', r['id'], '--report', str(report))['agent_review']
             self.cli('review-claim', '--run', r['id'], '--id', a['id'], '--actor', f'reviewer-{cycle}')
             verdict = self.root / 'verdict.json'
@@ -1951,12 +1957,19 @@ class ControlTests(unittest.TestCase):
             out = self.cli('review-conclude', '--run', r['id'], '--id', a['id'],
                            '--actor', f'reviewer-{cycle}', '--result', str(verdict))
             self.assertFalse(out['handoff']['ready_for_user'])
-            self.assertEqual(out['handoff']['action'], 'fix_findings' if cycle < 3 else 'ask_user')
-            self.assertEqual(out['handoff']['automatic_returns_remaining'], 3 - cycle)
-            if cycle < 3:
+            self.assertEqual(out['handoff']['action'], 'fix_findings' if cycle < 5 else 'ask_user')
+            self.assertEqual(out['handoff']['automatic_returns_remaining'], max(0, 5 - cycle))
+            if cycle < 5:
                 self.cli('review-feedback', '--run', r['id'], '--id', a['id'])
                 self.cli('review-feedback', '--run', r['id'], '--id', a['id'], '--delivered')
-        self.cli('review-feedback', '--run', r['id'], '--id', a['id'], ok=False)
+                self.cli('review-feedback', '--run', r['id'], '--id', a['id'], '--delivered')
+            else:
+                self.assertIn('один цикл', out['handoff']['next'])
+                self.cli('review-feedback', '--run', r['id'], '--id', a['id'], ok=False)
+                self.assertEqual(self.cli('run', r['id'])['status'], 'review')
+                if cycle == 5:
+                    allowed = self.cli('review-feedback', '--run', r['id'], '--id', a['id'], '--user-requested')
+                    self.assertTrue(allowed['feedback_user_requested'])
         self.assertFalse(any(n['title'].startswith('Готово к приёмке') for n in self.cli('notifications')))
 
     def test_auto_review_snapshot_failure_is_visible_without_ready_notice(self):

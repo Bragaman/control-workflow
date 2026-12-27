@@ -91,9 +91,12 @@ class MCPControlTests(fixture.ControlTests):
             self.assertEqual(task['reviewer'], 'user')
 
     def test_mcp_protocol_and_schema_errors(self):
-        names = {t['name'] for t in self.client.request('tools/list')['result']['tools']}
+        tools = {t['name']: t for t in self.client.request('tools/list')['result']['tools']}
+        names = tools.keys()
+        for name in ('finish', 'review-feedback'):
+            self.assertIn('пять автоматических возвратов', tools[name]['description'])
         self.assertTrue({'open', 'complete', 'review-request', 'memory-list'} <= names)
-        complete = next(t for t in self.client.request('tools/list')['result']['tools'] if t['name'] == 'complete')
+        complete = tools['complete']
         self.assertNotIn('keep_worktree', complete['inputSchema']['properties'])
         self.assertFalse(any(n.startswith('_') for n in names))
         self.assertNotIn('install', names)

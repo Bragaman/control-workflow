@@ -571,7 +571,7 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
     )
 }
 
-const MAX_AUTOMATIC_RETURNS: usize = 3;
+const MAX_AUTOMATIC_RETURNS: usize = 5;
 
 pub fn handoff(c: &Context, a: &Value, cycles: usize) -> Value {
     let action = match s(a, "status") {
@@ -589,7 +589,14 @@ pub fn handoff(c: &Context, a: &Value, cycles: usize) -> Value {
         "action": action,
         "instructions": c.program.join("docs/agent-review.md"),
         "automatic_returns_remaining": MAX_AUTOMATIC_RETURNS.saturating_sub(cycles),
-        "next": "Исполнитель продолжает auto в текущем ходе: claim pending, свежий subagent без истории переписки, conclude. При changes_requested подготовь review-feedback, исправь замечания сам в том же запуске и повтори finish; максимум три автоматических возврата на задачу. Passed разрешает показать результат, failed требует явно сообщить сбой. Complete выполняется только по поручению пользователя."
+        "next": match action {
+            "ask_user" if a["stale"] == true => "Замечания устарели. Для возврата нужно отдельное решение пользователя.",
+            "ask_user" => "Исчерпаны пять автоматических возвратов. Сверь остаток явного разрешения. Если его нет, предложи один цикл, до согласованного числа циклов или остановку. Каждый разрешённый возврат учти через review-feedback --user-requested.",
+            "fix_findings" => "Подготовь review-feedback, подтверди доставку, исправь замечания в том же запуске и повтори finish.",
+            "present_result" => "Покажи результат и заключение. Complete выполняется только по поручению пользователя.",
+            "report_review_failure" => "Сообщи об ошибке. Возобновление требует отдельного решения пользователя.",
+            _ => "В текущем ходе закрепи pending, запусти свежий независимый subagent без истории переписки и сохрани заключение. Для running дождись назначенного проверяющего. На задачу доступно до пяти автоматических возвратов."
+        }
     })
 }
 
@@ -1469,14 +1476,16 @@ fn feedback(
         let count = task_automatic_returns(c, r, &data)?;
         ensure!(
             count < MAX_AUTOMATIC_RETURNS || args["user_requested"] == true || legacy,
-            "Лимит трёх автоматических циклов задачи; нужно явное поручение пользователя"
+            "Исчерпаны пять автоматических возвратов на задачу. Дальше требуется явное поручение пользователя (--user-requested)"
         );
         ensure!(
             t["status"] == "review" && r["status"] == "review",
             "Задача уже не в review"
         );
         a["feedback_started"] = json!(now());
-        a["feedback_user_requested"] = args["user_requested"].clone();
+        if !legacy {
+            a["feedback_user_requested"] = args["user_requested"].clone();
+        }
         if s(&a, "feedback_message").is_empty() {
             let details = if findings.is_empty() {
                 let reason = if s(&a, "conclusion").is_empty() {
