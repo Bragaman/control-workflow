@@ -15,6 +15,25 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+// Only errors from spawn identify the executable. Opening a temporary file
+// or connecting to a socket can fail with the same OS error.
+#[derive(Debug)]
+pub(crate) struct SpawnError(String);
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+pub(crate) fn spawn(cmd: &mut Command) -> Result<std::process::Child> {
+    cmd.spawn().map_err(|error| {
+        let name = cmd.get_program().to_string_lossy();
+        let message = SpawnError(format!("Не удалось запустить {name}: {error}"));
+        anyhow::Error::new(error).context(message)
+    })
+}
+
 /// Output is spooled to anonymous files so neither stream can fill a pipe.
 pub fn output(cmd: &mut Command, timeout: Duration) -> Result<(bool, String, String)> {
     output_with_input(cmd, timeout, Stdio::null())
@@ -36,11 +55,11 @@ fn output_in(
 ) -> Result<(bool, String, String)> {
     let mut out = tempfile::tempfile_in(directory)?;
     let mut err = tempfile::tempfile_in(directory)?;
-    let mut child = cmd
-        .stdin(input)
-        .stdout(out.try_clone()?)
-        .stderr(err.try_clone()?)
-        .spawn()?;
+    let mut child = spawn(
+        cmd.stdin(input)
+            .stdout(out.try_clone()?)
+            .stderr(err.try_clone()?),
+    )?;
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait()? {

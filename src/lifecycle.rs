@@ -1110,7 +1110,16 @@ fn open_one(
     );
     let reopen = !t["active_run"].is_null();
     let (t, r) = start_task(c, t, reopen, true, requested, executor)?;
-    summary(c, &t, Some(&r), "preparing")
+    let mut result = summary(c, &t, Some(&r), "preparing")?;
+    // The terminal server can have a different PATH from the manager.
+    let agent = external::agent_kind(c, &r);
+    if !freehand::selected(&r) && crate::shipping::which(agent).is_none() {
+        result["warning"] = json!(format!(
+            "{agent} не найден в PATH панели. Подготовка началась. Проверьте {agent} в терминале исполнителя и статус через run {} --compact",
+            s(&r, "id")
+        ));
+    }
+    Ok(result)
 }
 pub fn open(c: &Context, a: &Value) -> Result<Value> {
     let mut results = vec![];
@@ -1124,7 +1133,10 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
             Ok(v) => results.push(v),
             Err(e) => {
                 let hc_unavailable = e.is::<hc::ConnectionUnavailable>();
-                let next_action = if hc_unavailable {
+                let spawn_failed = e.is::<external::SpawnError>();
+                let next_action = if spawn_failed {
+                    "Проверьте установку команды, PATH, путь в bindings/runtime.json и право на запуск. Выполните doctor".into()
+                } else if hc_unavailable {
                     let mut operation = format!("open {}", quote(&id));
                     if let Some(profile) = a["profile"].as_str() {
                         operation.push_str(&format!(" --profile {}", quote(profile)));
@@ -1142,6 +1154,16 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
                         &mut v,
                         crate::args::subset(&t, &["title", "status", "goal"]),
                     );
+                    if spawn_failed {
+                        v["adapter"] = c.settings["adapter"].clone();
+                        v["active_run"] = t["active_run"].clone();
+                        let step = if t["active_run"].is_null() {
+                            "Новый запуск не создан. После исправления повторите open"
+                        } else {
+                            "Сначала сверьте сохранённый запуск и терминал. Не запускайте второго исполнителя"
+                        };
+                        v["next_action"] = json!(format!("{next_action}. {step}"));
+                    }
                     if let Some(run) = t["active_run"].as_str()
                         && let Ok(r) = c.read(&c.run_file(run)?)
                     {
@@ -1150,8 +1172,10 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
                             &mut v,
                             json!({"run":run,"run_status":r["status"],"state":c.run_file(run)?,"tab":r["tab"],"pane":r["pane"]}),
                         );
-                        if hc_unavailable && hc::enabled(&r) {
+                        if spawn_failed || (hc_unavailable && hc::enabled(&r)) {
                             v["adapter"] = r["adapter"].clone();
+                        }
+                        if hc_unavailable && hc::enabled(&r) {
                             v["hc"] = hc::client(c, &r, None);
                             v["hc"]["terminal_state"] = json!("unknown");
                         }

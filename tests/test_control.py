@@ -2125,6 +2125,60 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(Path(results[0]["plan"]).read_text(), "Сохранённый план")
         self.assertEqual(sum(c[:2] == ["agent", "start"] for c in self.calls()), 2)
 
+    def test_doctor_distinguishes_missing_and_nonexecutable_transport(self):
+        config = Path(self.env['CONTROL_PLANE_CONFIG'])
+        original = json.loads(config.read_text())
+        bindings = self.root / 'bindings'
+        bindings.mkdir(exist_ok=True)
+        for adapter, name in [('herdr-codex', 'herdr'), ('hc-codex', 'hc')]:
+            path = bindings / name
+            (bindings / 'runtime.json').write_text(json.dumps({name + '_executable': str(path)}))
+            config.write_text(json.dumps(dict(original, adapter=adapter)))
+            self.assertFalse(self.cli('doctor')[str(path)]['found'])
+            path.touch(mode=0o644)
+            error = self.cli('doctor', ok=False)
+            self.assertEqual(error['error_code'], 'panel_error')
+            self.assertIn(str(path), error['error'])
+
+    def test_missing_transport_preserves_task_and_allows_retry(self):
+        self.create()
+        config = Path(self.env['CONTROL_PLANE_CONFIG'])
+        original = json.loads(config.read_text())
+        empty = dict(self.env, PATH=str(self.root / 'empty'))
+        for adapter, transport in [('herdr-codex', 'herdr'), ('hc-codex', 'hc')]:
+            config.write_text(json.dumps(dict(original, adapter=adapter)))
+            doctor = self.cli('doctor', env=empty)
+            for name in (transport, 'codex'):
+                self.assertFalse(doctor[name]['found'])
+                self.assertIn(name, doctor[name]['next_action'])
+            error, = self.cli('open', 'task1', env=empty, ok=False)
+            self.assertEqual(error['error_code'], 'panel_error')
+            self.assertEqual(error['adapter'], adapter)
+            self.assertIn(transport, error['error'])
+            self.assertIn('doctor', error['next_action'])
+            self.assertIsNone(error['active_run'])
+            task, = self.cli('tasks')
+            self.assertEqual(task['status'], 'backlog')
+            self.assertIsNone(task['active_run'])
+
+        config.write_text(json.dumps(original))
+        # The server can start its own agent even if the manager cannot see it.
+        (self.root / 'bin/python3').symlink_to(sys.executable)
+        self.env['PATH'] = str(self.root / 'bin')
+        result, = self.cli('open', 'task1')
+        self.assertIn(self.env.get('FAKE_KIND', 'codex'), result['warning'])
+        run = result['run']
+        self.wait_run(run)
+        self.wait_launcher(run)
+        error, = self.cli('open', 'task1', env=empty, ok=False)
+        self.assertEqual(error['run'], run)
+        self.assertEqual(error['active_run'], run)
+        self.assertEqual(error['run_status'], 'running')
+        self.assertNotIn('повторите open', error['next_action'])
+        self.env.update(FAKE_LIVE='1', FAKE_AUTO_ASSIGNMENT='1')
+        self.assertEqual(self.cli('open', 'task1')[0]['run'], run)
+        self.assertEqual(len([c for c in self.calls() if c[:2] == ['agent', 'start']]), 1)
+
     def test_open_live_executor_is_idempotent(self):
         self.create()
         run = self.start()

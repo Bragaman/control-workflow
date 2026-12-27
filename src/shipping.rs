@@ -54,11 +54,7 @@ pub fn doctor(c: &Context) -> Result<Value> {
         } else {
             c.machine["herdr_executable"].as_str().unwrap_or("herdr")
         },
-        if c.settings["adapter"] == "herdr-claude" {
-            "claude"
-        } else {
-            "codex"
-        },
+        external::agent_kind(c, &c.settings),
     ] {
         let exe = which(name);
         let mut info = json!({"found":exe.is_some()});
@@ -66,6 +62,10 @@ pub fn doctor(c: &Context) -> Result<Value> {
             let (_, out, _) =
                 external::output(Command::new(exe).arg("--version"), Duration::from_secs(10))?;
             info["version"] = json!(out.lines().take(1).collect::<Vec<_>>());
+        } else {
+            info["next_action"] = json!(format!(
+                "Проверьте установку {name}, путь и право на запуск. Повторите doctor"
+            ));
         }
         v[name] = info;
     }

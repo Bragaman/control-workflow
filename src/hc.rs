@@ -187,12 +187,13 @@ impl Connection {
         stream
             .set_write_timeout(Some(Duration::from_secs(30)))
             .map_err(access_error)?;
-        let child = command(c, session)
-            .args(["connect", "--session", session])
-            .stdin(OwnedFd::from(peer.try_clone()?))
-            .stdout(OwnedFd::from(peer))
-            .stderr(Stdio::piped())
-            .spawn()?;
+        let child = external::spawn(
+            command(c, session)
+                .args(["connect", "--session", session])
+                .stdin(OwnedFd::from(peer.try_clone()?))
+                .stdout(OwnedFd::from(peer))
+                .stderr(Stdio::piped()),
+        )?;
         let mut conn = Self {
             child,
             stream: BufReader::new(stream),
