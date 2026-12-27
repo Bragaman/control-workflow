@@ -854,6 +854,19 @@
     "name": "task-set",
     "options": [
       {
+        "name": "replace_dependency",
+        "help": "OLD=NEW заменяет одну зависимость в очереди без активного запуска. Используйте отдельно от других правок.",
+        "flags": [
+          "--replace-dependency"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false
+      },
+      {
         "name": "compact",
         "flags": [
           "--compact"

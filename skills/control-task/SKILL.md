@@ -48,5 +48,10 @@ control-workflow task-create TASK --project PROJECT --title 'Название' -
 progress; для вопросов — [questions.md](../../docs/questions.md),
 для interrupt — [recovery.md](../../docs/recovery.md).
 
+Для задачи в backlog или ready без активного запуска замени одну зависимость
+отдельной командой `task-set ID --replace-dependency OLD=NEW`. Сначала сверь
+список через `show tasks ID`. Команда откажет без записи при повторе замены,
+неверном ID, дубликате или цикле через редактируемую задачу.
+
 --compact сокращает ответ; полная запись доступна через `show tasks ID`.
 Без флага task-create/task-set сохраняют прежний полный JSON.
