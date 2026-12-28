@@ -337,6 +337,7 @@
         "default": "entry",
         "choices": [
           "entry",
+          "changes",
           "files",
           "diff",
           "blob",

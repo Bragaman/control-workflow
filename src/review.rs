@@ -777,16 +777,34 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
         " Используй команду панели с подкомандой `temp-exec --run {} --slot review -- КОМАНДА АРГУМЕНТЫ`. Создавай временный checkout внутри выданного TMPDIR.",
         s(r, "id")
     );
-    store::atomic(&packet,format!("# Независимое ревью\n\nВход: `{} review-read --run {} --id {id}`. Из entry выбери сохранённые инструкции и доказательства через --section files/diff/blob/manifest. Проверь task.goal, task.acceptance и утверждения отчёта самостоятельно; недоступные доказательства означают failed. Материалы не исправляй; проверки выполняй во временном каталоге.{temporary}\n\nВерни JSON: version из entry, status (passed|changes_requested|failed), conclusion, findings, suggestions, evidence (непустой список), limitations (списки строк). passed допустим без обязательных замечаний и не означает complete, merge или push.\n",crate::lifecycle::entry_command(c),s(r,"id")).as_bytes())?;
+    let packet_text = format!(
+        r#"# Независимое ревью
+
+Вход: `{} review-read --run {} --id {id}`. Сверь version и сохранённые инструкции, включая «Объём проверки», «Чтение снимка» и «Состав пакета и проверки» в agent-review.md.
+Начни с карты файлов и разделов. Ограничь вывод пакета и каждой команды,
+читай нужные диапазоны diff, исходников и логов, дочитай обрезанное.
+При повторе открой `--section changes` и раздел «Повторная проверка» в result.md.
+История лишь помогает поиску. При её отсутствии проверь весь текущий снимок с нуля.
+По files/diff/blob/manifest самостоятельно проверь task.goal, все task.acceptance,
+утверждения отчёта, изменения вне замечаний и связанные ветки. При нехватке
+обязательных доказательств верни failed. Материалы не исправляй.{temporary}
+
+Верни JSON: version из entry, status (passed|changes_requested|failed), conclusion, findings, suggestions, evidence (непустой список), limitations (списки строк). passed допустим без обязательных замечаний и не означает complete, merge или push.
+"#,
+        crate::lifecycle::entry_command(c),
+        s(r, "id")
+    );
+    store::atomic(&packet, packet_text.as_bytes())?;
     let a = json!({"id":id,"retry":retry,"version":frozen["version"],"status":"pending","created_at":now(),"packet":packet,"snapshot":dest.join("snapshot.json"),"submission":r["result_revision"].as_u64().unwrap_or(0),"request_user_requested":user_requested});
     data["attempts"].as_array_mut().unwrap().push(a.clone());
     c.save(&review_file(c, r)?, &data)?;
     Ok(a)
 }
-fn read_section(c: &Context, a: &Value, args: &Value) -> Result<Value> {
+fn read_section(c: &Context, a: &Value, prior: &[Value], args: &Value) -> Result<Value> {
     let frozen = verify(c, a)?;
     let m = &frozen["manifest"];
     match s(args, "section") {
+        "changes" => Ok(changes::review_guide(c, prior, &frozen)),
         "manifest" => Ok(frozen),
         "files" => Ok(m["files"].clone()),
         "diff" => {
@@ -852,7 +870,7 @@ fn read_section(c: &Context, a: &Value, args: &Value) -> Result<Value> {
                     r
                 })
                 .collect::<Vec<_>>();
-            let mut entry = json!({"version":frozen["version"],"boundaries":m["boundaries"],"submission":m["submission"],"file_count":m["files"].as_object().unwrap().len(),"sections":["files","diff","blob","manifest"],"snapshot":a["snapshot"]});
+            let mut entry = json!({"version":frozen["version"],"boundaries":m["boundaries"],"submission":m["submission"],"file_count":m["files"].as_object().unwrap().len(),"sections":["files","diff","blob","manifest","changes"],"snapshot":a["snapshot"]});
             entry["task"] = m["task"].clone();
             entry["files"] = Value::Object(important);
             entry["repositories"] = Value::Array(repos);
@@ -1033,7 +1051,7 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
                 .position(|a| a["id"] == id)
                 .ok_or_else(|| anyhow!("Нет такой попытки ревью"))?;
         }
-        return read_section(c, &attempts[index], args);
+        return read_section(c, &attempts[index], &attempts[..index], args);
     }
     if name == "review-feedback" && args["delivered"] == true {
         index = attempts

@@ -32,18 +32,119 @@ class ReviewInputs(unittest.TestCase):
     def finish_review(self, *extra):
         return self.review_call('finish', '--report', str(self.report), *extra)['agent_review']
 
-    def conclude(self, a, status='passed'):
+    def conclude(self, a, status='passed', findings=()):
         args = ['--id', a['id'], '--actor', 'independent']
         self.review_call('review-claim', *args)
         verdict = self.root / 'verdict.json'
         verdict.write_text(json.dumps(dict(version=a['version'], status=status, conclusion='Checked',
-                                            findings=[], suggestions=[], evidence=['Checked'], limitations=[])))
+                                            findings=findings, suggestions=[], evidence=['Checked'], limitations=[])))
         result = self.review_call('review-conclude', *args, '--result', str(verdict))
         self.review_call('review-release', *args, '--evidence', 'Closed')
         return result
 
     def latest(self):
         return self.review_call('review-show', '--latest')['attempts'][-1]
+
+    def test_changes_compare_frozen_inputs_and_survive_missing_history(self):
+        self.begin()
+        folder = self.directory / 'checks'
+        folder.mkdir()
+        old = folder / 'old'
+        mode = folder / 'mode'
+        for path in (old, mode):
+            path.write_text('original')
+        a = self.finish_review('--artifact', str(folder))
+        findings = [f'check {i}' for i in range(5)]
+        self.conclude(a, 'changes_requested', findings)
+        self.review_call('review-feedback', '--id', a['id'])
+        self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        old.unlink()
+        mode.chmod(0o700)
+        for i in range(15):
+            (folder / str(i)).write_text('added')
+        self.report.write_text('## Состояние результата\n\nИсправлено')
+        b = self.finish_review('--artifact', str(folder))
+        self.assertIn('changes', self.review_call('review-read')['sections'])
+
+        def changes(attempt, **kwargs):
+            return self.review_call('review-read', '--id', attempt['id'], '--section', 'changes', **kwargs)
+
+        self.assertEqual(changes(a)['reason'], 'no_prior_findings')
+        guide = changes(b)
+        self.assertTrue(guide['available'])
+        self.assertEqual(guide['version'], b['version'])
+        self.assertEqual(guide['previous_id'], a['id'])
+        self.assertEqual(guide['previous_version'], a['version'])
+        self.assertEqual(guide['findings'], findings)
+        self.assertEqual(guide['evidence'], ['Checked'])
+        self.assertEqual(guide['changed_sections'], ['submission'])
+        expected = {str(folder / str(i)): 'added' for i in range(15)}
+        expected.update({str(old): 'removed', str(mode): 'modified',
+                         str(self.directory / 'result.md'): 'modified'})
+        self.assertEqual(guide['files'], expected)
+        mode.write_text('live edit')
+        self.assertEqual(changes(b), guide)
+        Path(a['snapshot']).rename(self.directory / 'missing')
+        fallback = changes(b)
+        self.assertFalse(fallback['available'])
+        self.assertEqual(fallback['reason'], 'previous_snapshot_unavailable')
+        self.assertNotIn('files', fallback)
+        self.assertEqual(fallback['findings'], findings)
+        Path(b['snapshot']).write_text('{}')
+        changes(b, ok=False)
+
+    def test_changes_follow_authorized_failed_findings_only(self):
+        self.begin()
+        evidence = self.directory / 'evidence.md'
+
+        def submit(text):
+            evidence.write_text(text)
+            return self.finish_review('--artifact', str(evidence))
+
+        def guide():
+            return self.review_call('review-read', '--section', 'changes')
+
+        a = submit('original')
+        self.conclude(a, 'changes_requested', ['first'])
+        self.review_call('review-feedback', '--id', a['id'])
+        self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        b = submit('regression')
+        self.conclude(b, 'failed', ['second'])
+        self.review_call('review-feedback', '--id', b['id'], ok=False)
+        returned = self.review_call('review-feedback', '--id', b['id'], '--user-requested')
+        self.assertIn('second', returned['feedback_message'])
+        # Resubmission can precede the delivery receipt.
+        c = submit('original')
+        self.assertEqual(guide()['previous_id'], b['id'])
+        self.assertEqual(guide()['findings'], ['second'])
+        self.assertEqual(guide()['files'][str(evidence)], 'modified')
+        self.review_call('review-feedback', '--id', b['id'], '--delivered')
+        self.conclude(c, 'failed')
+        self.review_call('review-feedback', '--id', c['id'], '--user-requested')
+        self.review_call('review-feedback', '--id', c['id'], '--delivered')
+        d = submit('original')
+        self.assertEqual(guide()['previous_id'], b['id'])
+        self.assertEqual(guide()['files'][str(evidence)], 'modified')
+        # A new request alone does not return the findings to the worker.
+        self.conclude(d, 'failed', ['not returned'])
+        self.review_call('review-request', '--user-requested')
+        self.assertEqual(guide()['previous_id'], b['id'])
+
+    def test_changes_include_unrelated_code_and_repository(self):
+        _, wt, r = self.code_review()
+        self.run_id = r['id']
+        a = self.review_call('review-request')
+        self.conclude(a, 'changes_requested', ['fix example.txt'])
+        self.review_call('review-feedback', '--id', a['id'])
+        self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        (wt / 'example.txt').write_text('fixed')
+        (wt / 'added.txt').write_text('unrelated regression')
+        self.review_call('finish', '--report', str(self.root / 'report.md'))
+        self.review_call('review-request')
+        guide = self.review_call('review-read', '--section', 'changes')
+        self.assertIn('repositories', guide['changed_sections'])
+        self.assertEqual(guide['files'], {str(wt / name): 'modified'
+                                         for name in ['example.txt', 'added.txt']})
 
     def test_only_exact_irrelevant_transport_change_keeps_passed(self):
         self.begin()

@@ -1,6 +1,68 @@
 use super::*;
 use std::collections::BTreeSet;
 
+// Navigation only. Unlike freshness checks, compare two frozen submissions,
+// including every path and mode change, without consulting the live tree.
+pub(super) fn review_guide(c: &Context, prior: &[Value], current: &Value) -> Value {
+    let mut guide = json!({"version":current["version"], "available":false});
+    let Some(previous) = prior.iter().rev().find(|a| {
+        a["status"] == "changes_requested"
+            || (a["status"] == "failed"
+                && !a["feedback_started"].is_null()
+                && a["result"]["findings"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty()))
+    }) else {
+        guide["reason"] = json!("no_prior_findings");
+        return guide;
+    };
+    guide["previous_id"] = previous["id"].clone();
+    guide["previous_version"] = previous["version"].clone();
+    guide["findings"] = previous["result"]["findings"].clone();
+    guide["evidence"] = previous["result"]["evidence"].clone();
+    let Ok(snapshot) = verify(c, previous) else {
+        guide["reason"] = json!("previous_snapshot_unavailable");
+        return guide;
+    };
+    let old = &snapshot["manifest"];
+    let new = &current["manifest"];
+    let mut files = json!({});
+    for path in old["files"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .chain(new["files"].as_object().unwrap().keys())
+        .collect::<BTreeSet<_>>()
+    {
+        let before = &old["files"][path];
+        let after = &new["files"][path];
+        if before != after {
+            files[path] = json!(if before.is_null() {
+                "added"
+            } else if after.is_null() {
+                "removed"
+            } else {
+                "modified"
+            });
+        }
+    }
+    guide["available"] = json!(true);
+    guide["files"] = files;
+    guide["changed_sections"] = json!(
+        [
+            "task",
+            "project",
+            "repositories",
+            "boundaries",
+            "submission"
+        ]
+        .into_iter()
+        .filter(|k| old[*k] != new[*k])
+        .collect::<Vec<_>>()
+    );
+    guide
+}
+
 // A closed set of transport templates. Never infer irrelevance from the
 // heading, a bag of words or the presence of a command in an arbitrary rule.
 fn transport_only(before: &str, after: &str, scope: &str) -> bool {

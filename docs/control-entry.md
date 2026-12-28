@@ -23,6 +23,7 @@ CONTROL_PLANE_CONFIG, CONTROL_PLANE_BINDINGS; CONTROL_PLANE_ROOT — прежн�
 через `herdr session list`. При запрете сокета повтори ту же команду с разрешением
 вне песочницы. Не подставляй HERDR_ENV и не выбирай чужой текущий workspace.
 
-Исполнитель читает [worker.md](worker.md). При составлении плана читай
+Исполнитель использует [worker.md](worker.md) выбранной установки.
+Если эта версия уже целиком в окне, повторять чтение не нужно. При составлении плана читай
 [planning.md](planning.md), при ошибке запуска — [recovery.md](recovery.md),
 при выборе Git-режима или приёмке — [git-policy.md](git-policy.md).
