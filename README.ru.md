@@ -1,25 +1,29 @@
-# Control Workflow
+# ![](docs/guide/assets/control.svg) Control Workflow
 
-[English](README.md) · **Русский**
+[![Release](https://img.shields.io/github/v/release/Bragaman/control-workflow?label=Release&color=6260ba)](https://github.com/Bragaman/control-workflow/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Bragaman/control-workflow/rust.yml?branch=main&label=CI)](https://github.com/Bragaman/control-workflow/actions/workflows/rust.yml?query=branch%3Amain)
+[![MIT](https://img.shields.io/badge/license-MIT-147c66)](LICENSE)
+· [English](README.md)
 
-**Запускайте задачи Codex параллельно из одного чата.**
-Скажите управляющему «Запусти `docs` и `install`». У каждого исполнителя
-будет своя вкладка в Herdr, где можно обсудить правки. Control Workflow
-сохраняет цель, план и отчёт каждой задачи на диске.
+**Запускайте задачи Codex параллельно из одного чата.** Скажите «Запусти `docs` и `install`».
+Один агент обновит README, пока другой проверяет установку.
 
-[Проба без входа на Linux x86_64](#linux) · [Скачать](https://github.com/Bragaman/control-workflow/releases/latest) · [Установить](docs/guide/installation.md) · [Первая задача](docs/guide/first-task.md)
+[Начать с Codex](#codex) · [Проба без входа](#linux) · [Скачать](https://github.com/Bragaman/control-workflow/releases/latest)
 
-Экспериментальная утилита командной строки для Linux x86_64, Linux ARM64 и macOS ARM64.
-Для запуска агентов нужны Herdr TUI или Core и вход в Codex CLI.
-
-**«Какой релиз мы раскатили последним?»** Пока один агент обновляет README,
-а другой проверяет установку, управляющий найдёт версию в отчёте по закрытой задаче.
-
-[![После закрытия release управляющий запускает docs и install в отдельных вкладках и находит версию в отчёте по release.](docs/guide/assets/workflow.ru.gif)](docs/guide/assets/workflow.ru.gif)
+[![В Herdr открыты вкладки docs и install. Обе задачи в статусе running.](docs/guide/assets/workflow.ru.gif)](docs/guide/assets/workflow.ru.gif)
 
 *Пример в Herdr Desktop на тестовых данных. Интерфейс, диалог и раскатка смоделированы.*
 
-## Первая задача с агентом
+## Что можно делать из чата
+
+- **Выбирать задачи.** Узнайте, что есть в очереди, и запустите одну или несколько задач по имени.
+- **Обсуждать правки.** У каждого агента своя вкладка в Herdr. Для каждой задачи с кодом панель создаёт отдельную рабочую копию Git (worktree).
+- **[Продолжать после перерыва](docs/guide/workflow.md).** Спросите «Какой релиз мы раскатили последним?» Управляющий найдёт версию в отчёте по закрытой задаче. Планы и отчёты хранятся на диске.
+- **Принимать работу.** Запросите независимую проверку, затем решите, принять результат или вернуть его на доработку.
+
+<a id="codex" name="codex"></a>
+
+## Первая задача с Codex
 
 [Настройте Codex как управляющего](docs/guide/installation.md) и попросите его
 [создать задачу `checklist`](docs/guide/first-task.md). Цель — составить
@@ -79,23 +83,18 @@
 Когда закончите, проверьте путь и удалите только этот каталог.
 В рабочей панели пробная задача не появится.
 
-## Как устроена работа
+## Перед работой с проектом
 
-![Вы выбираете задачу, управляющий запускает исполнителя, другой агент проверяет отчёт, вы принимаете работу.](docs/guide/assets/roles.svg)
-
-- **Очередь.** Попросите управляющего записать задачи проекта. Он запустит
-  только те, которые вы выберете.
-- **Проверка.** Если включено независимое ревью, работу проверит другой агент.
-  Даже после успешного ревью вы решаете, принять результат или попросить правки.
-- **Код.** Для каждой задачи с кодом панель создаёт отдельную рабочую копию Git
-  (worktree). Перед приёмкой проверьте [режим Git](docs/guide/workflow.md#git).
-  Панель может влить изменения в основную ветку и отправить их на сервер.
+Control Workflow — экспериментальная утилита командной строки для Linux x86_64, Linux ARM64 и macOS ARM64.
+Для запуска агентов нужны Herdr TUI или Core и вход в Codex CLI.
+Поддержка Claude Code через Herdr TUI экспериментальная.
 
 Агент может передавать контекст задачи своему провайдеру.
 [Проверьте права доступа и настройки](docs/guide/settings.md).
-Поддержка Claude Code через Herdr TUI экспериментальная.
+Перед приёмкой кода проверьте [режим Git](docs/guide/workflow.md#git).
+Панель может влить изменения в основную ветку и отправить их на сервер.
 
-[Как продолжить работу после перерыва](docs/guide/workflow.md) · [Справка по командам](docs/guide/reference.md)
+[От постановки до приёмки](docs/guide/assets/roles.svg) · [Справка по командам](docs/guide/reference.md)
 
 ## Участие в проекте
 

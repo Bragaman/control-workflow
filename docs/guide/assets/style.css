@@ -24,7 +24,9 @@
 .md-typeset h1 { margin-bottom: 1rem; color: var(--md-default-fg-color); font-size: 2rem; font-weight: 750; letter-spacing: -.04em; line-height: 1.2; }
 .md-typeset h2 { margin-top: 2rem; font-size: 1.2rem; font-weight: 650; letter-spacing: -.02em; }
 .md-typeset .md-button { margin: .25rem .5rem .5rem 0; border-radius: .4rem; padding: .55em 1.15em; font-size: .75rem; }
-.md-typeset img[src$=".svg"] { display: block; width: 100%; max-width: 28rem; margin: 1.5rem auto; border: 1px solid #dce3ee; border-radius: .7rem; }
+.md-typeset h1 img { vertical-align: middle; }
+.md-typeset img[src^="https://img.shields.io/"] { vertical-align: middle; }
+.md-typeset p > img[src$=".svg"] { display: block; width: 100%; max-width: 28rem; margin: 1.5rem auto; border: 1px solid #dce3ee; border-radius: .7rem; }
 .md-typeset pre > code { border-radius: .4rem; font-size: .7rem; line-height: 1.65; }
 .md-typeset table:not([class]) { border-radius: .4rem; font-size: .72rem; }
 .md-nav { font-size: .72rem; line-height: 1.5; }

@@ -132,6 +132,10 @@ pub const FILES: &[(&str, &str)] = &[
         include_str!("../docs/guide/reference.md"),
     ),
     (
+        "docs/guide/assets/control.svg",
+        include_str!("../docs/guide/assets/control.svg"),
+    ),
+    (
         "docs/guide/assets/roles.svg",
         include_str!("../docs/guide/assets/roles.svg"),
     ),

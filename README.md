@@ -1,36 +1,82 @@
-# Control Workflow
+# ![](docs/guide/assets/control.svg) Control Workflow
 
-**English** · [Русский](README.ru.md)
+[![Release](https://img.shields.io/github/v/release/Bragaman/control-workflow?label=Release&color=6260ba)](https://github.com/Bragaman/control-workflow/releases/latest)
+[![CI](https://img.shields.io/github/actions/workflow/status/Bragaman/control-workflow/rust.yml?branch=main&label=CI)](https://github.com/Bragaman/control-workflow/actions/workflows/rust.yml?query=branch%3Amain)
+[![MIT](https://img.shields.io/badge/license-MIT-147c66)](LICENSE)
+· [Русский](README.ru.md)
 
-**Run Codex tasks in parallel from one chat.**
-Tell the manager “Start `docs` and `install`.” Each agent gets its own Herdr
-tab where you can ask for changes. Control Workflow saves each task’s goal,
-plan and report on disk.
+**Run Codex tasks in parallel from one chat.** Say “Start `docs` and `install`.”
+One agent updates the README while the other checks the installation.
 
-[Try without signing in on Linux x86_64](#try) · [Download](https://github.com/Bragaman/control-workflow/releases/latest) · [Install](docs/guide/installation.md) · [First task](docs/guide/first-task.md)
+[Start with Codex](#start-with-codex) · [Try without signing in](#try) · [Download](https://github.com/Bragaman/control-workflow/releases/latest)
 
-Experimental CLI for Linux x86_64, Linux ARM64 and macOS ARM64.
-To run agents, install Herdr TUI or Herdr Core and sign in to Codex CLI.
-
-**“Which release did we deploy last?”** Ask the manager while one agent
-updates the README and another tests the installer. The manager looks up
-the version in the completed task’s report.
-
-[![After you close release, the manager starts docs and install in separate tabs and looks up the last deployed version in the release report.](docs/guide/assets/workflow.gif)](docs/guide/assets/workflow.gif)
+[![Herdr shows docs and install in separate tabs, both running.](docs/guide/assets/workflow.gif)](docs/guide/assets/workflow.gif)
 
 *Herdr Desktop demo with test data. The interface, conversation and deployment are simulated.*
 
-## Your first task with an agent
+## What you can do from chat
 
-[Set up Codex as the manager](docs/guide/installation.md) and ask it to
-[create a task called `checklist`](docs/guide/first-task.md). The goal is to
-draft five checks for your next release without changing any project files.
+- **Choose tasks.** Ask what’s in the backlog and start one or several by name.
+- **Guide each agent.** Ask for changes in its Herdr tab. Each coding task has its own Git worktree.
+- **Pick up where you left off.** [Resume a task](docs/guide/workflow.md) or ask “Which release did we deploy last?” The manager can find it in a closed task’s report. Plans and reports stay on disk.
+- **Decide what to accept.** Request an independent review, then accept the work or send it back for changes.
 
-Ask “What’s in the backlog?” When you’re ready, say “Start `checklist`.”
-Read the list in the task’s tab. If a check has unclear pass criteria, ask
-the worker for an example.
+## Start with Codex
 
-The detailed guides are in Russian.
+This example uses Linux x86_64 and [Herdr Core](https://github.com/herdrdev/herdr-core#install).
+Install Core and [Codex CLI](https://learn.chatgpt.com/docs/codex/cli), sign in to Codex
+and check that `hc --version` and `codex --version` work.
+Agents may send task context to their provider. Use test data and keep secrets out of prompts.
+
+Download `control-workflow-v0.8.0-linux-x86_64.tar.gz` and `SHA256SUMS` from
+[the official release](https://github.com/Bragaman/control-workflow/releases/tag/v0.8.0)
+into an empty directory. Run this block there. It checks the archive and stops
+if `~/cw-demo` already exists. Keep that folder for future sessions.
+
+```sh
+(
+  set -eu
+  archive=control-workflow-v0.8.0-linux-x86_64.tar.gz
+  awk -v file="$archive" '$2 == file' SHA256SUMS | sha256sum -c -
+  root="$HOME/cw-demo"
+  mkdir "$root"
+  mkdir "$root/program"
+  tar -xzf "$archive" -C "$root/program"
+  sed 's/herdr-codex/hc-codex/' "$root/program/examples/config-codex.json" > "$root/config.json"
+  cw() {
+    "$root/program/bin/control-workflow" --program-root "$root/program" \
+      --state-root "$root/state" --bindings-root "$root/bindings" \
+      --config "$root/config.json" "$@"
+  }
+  cw environment
+  cw doctor
+  cw skills --destination "$root/.agents/skills"
+)
+```
+
+Check that all four paths point inside `cw-demo`, the adapter is `hc-codex`
+and both `codex.found` and `hc.found` are `true`. If either is missing,
+fix your PATH first. Start the manager from the same shell.
+
+```sh
+cd "$HOME/cw-demo" && codex
+```
+
+Trust the folder only if you recognize its contents. Send this to Codex.
+
+```text
+Reply in English. Use the control skills with this prefix from ~/cw-demo for every panel command.
+./program/bin/control-workflow --program-root ./program --state-root ./state --bindings-root ./bindings --config ./config.json
+Check the paths and show me the model for a normal planning task.
+Create project demo and a no-code task checklist with automatic review.
+Draft five CLI release checks in English, each with a pass condition.
+Do not perform the checks or edit project files. Show the backlog without starting anything.
+```
+
+Check the goal and permissions. Confirm your Codex account has access to the selected model. Then say **“Start checklist.”**
+Open the task tab in Herdr Desktop or ask the manager for the `hc.attach`
+command. Ask for the report and review in English. Even after a passing
+review, the task waits for your decision.
 
 <a id="try" name="try"></a>
 
@@ -82,25 +128,17 @@ Each run prints the path to a new temporary directory. To clean up,
 check that path and remove only that directory. The sample task stays
 separate from your regular task list.
 
-## How it works
+## Before you use a real project
 
-**You** choose a task → **the manager** opens a terminal → **the worker**
-saves a report → **a reviewer** checks it → **you** accept it or ask for changes.
+Control Workflow is an experimental CLI for Linux x86_64, Linux ARM64 and macOS ARM64.
+Codex agents need Herdr Core or Herdr TUI. Claude Code support via Herdr TUI is experimental.
 
-- **Backlog.** Ask the manager to list the tasks for your project. It starts
-  only the ones you choose.
-- **Review.** You can have a second agent review the work. Even if the review
-  passes, you decide whether to accept the result or ask for changes.
-- **Code.** Each coding task gets a separate Git worktree. Check the
-  [Git mode](docs/guide/workflow.md#git) before accepting the work.
-  Control Workflow can merge changes into the main branch and push them
-  to the remote.
+Check the [Git mode](docs/guide/workflow.md#git) before accepting code.
+Acceptance can merge changes into the main branch and push to the remote.
 
-An agent may send task context to its provider.
-[Check permissions and data handling](docs/guide/settings.md).
-Claude Code support via Herdr TUI is experimental.
-
-[Resume a task](docs/guide/workflow.md) · [CLI reference](docs/guide/reference.md)
+Detailed guides in Russian cover [installation](docs/guide/installation.md),
+[your first task](docs/guide/first-task.md), [permissions and data handling](docs/guide/settings.md)
+and [CLI commands](docs/guide/reference.md).
 
 ## Contribute
 

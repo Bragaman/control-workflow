@@ -32,7 +32,7 @@ NATIVE_FILES = {'build.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
                                'run_temp.rs', 'run_temp/inspector.rs', 'schedule.rs', 'shipping.rs', 'store.rs')}
 PUBLIC_DOCS = {'docs/guide/' + name for name in (
     'installation.md', 'first-task.md', 'workflow.md', 'settings.md', 'reference.md',
-    'assets/roles.svg', 'assets/lifecycle.svg', 'assets/storage.svg', 'assets/style.css')}
+    'assets/control.svg', 'assets/roles.svg', 'assets/lifecycle.svg', 'assets/storage.svg', 'assets/style.css')}
 ALLOWLIST |= {'scripts/agent-retro.py', 'tests/test_retro.py', 'src/review/changes.rs',
               'src/review/preflight.rs', 'tests/test_review_inputs.py'}
 ALLOWLIST |= {'tests/test_task_handoff.py', 'src/run_temp/macos.rs', 'tests/test_temp_slots.py'}
@@ -41,9 +41,11 @@ ALLOWLIST |= {'.agents/skills/control-release/SKILL.md', 'scripts/release.py', '
 DEMO_HASHES = {
     'docs/guide/assets/workflow.gif': {
         '328adfd3cf8ad380e86f068ce610fe56beb3747948eaecdaa34fa120362b9a1c',
+        'dffced5cdcf7e9e6df71bee121bc76734b898176a209e7ce9db5da348a573ddb',
     },
     'docs/guide/assets/workflow.ru.gif': {
         '19c1c95ced0b61592451c05fd8fb89787dd41f2dcb124b3cdf969922eb291347',
+        'deb04f445c196333390f635172e408ce030ac9f193cedf7c1a5b58ad8b72766b',
     },
 }
 ALLOWLIST |= PUBLIC_DOCS | DEMO_HASHES.keys()
