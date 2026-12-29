@@ -211,7 +211,16 @@ pub fn validate_artifacts(c: &Context, r: &Value) -> Result<()> {
     Ok(())
 }
 pub fn snapshot(c: &Context, t: &Value, r: &Value, destination: Option<&Path>) -> Result<Value> {
-    collect_snapshot(c, t, r, destination, None)
+    collect_snapshot(c, t, r, destination, None, None)
+}
+
+pub fn check_submission(c: &Context, t: &Value, r: &Value, report: &str) -> Result<Value> {
+    let enabled = t["agent_review_policy"] != "off";
+    if enabled {
+        let candidate = collect_snapshot(c, t, r, None, None, Some(report))?;
+        preflight::check_inputs(c, r, &candidate, false, Some(report))?;
+    }
+    Ok(json!({"checked":"report","review_inputs_checked":enabled,"submitted":false}))
 }
 
 fn collect_snapshot(
@@ -220,11 +229,17 @@ fn collect_snapshot(
     r: &Value,
     destination: Option<&Path>,
     bound: Option<&Value>,
+    preview: Option<&str>,
 ) -> Result<Value> {
     let mut files = json!({});
     let dir = c.run_file(s(r, "id"))?.parent().unwrap().to_path_buf();
-    for name in ["assignment.md", "result.md"] {
-        capture(&dir.join(name), &mut files, destination)?;
+    capture(&dir.join("assignment.md"), &mut files, destination)?;
+    let result = dir.join("result.md");
+    if let Some(report) = preview {
+        files[result.to_string_lossy().as_ref()] =
+            json!({"kind":"file","sha256":digest(report.as_bytes())});
+    } else {
+        capture(&result, &mut files, destination)?;
     }
     if !r["initial_plan"].is_null() {
         let path = dir.join("plan.initial.md");
@@ -237,6 +252,9 @@ fn collect_snapshot(
     }
     let project = c.read(&c.path("projects", s(t, "project"))?)?;
     for value in strings(&r["review_artifacts"]) {
+        if preview.is_some() && Path::new(&value) == result {
+            continue;
+        }
         if bound.is_some() && preflight::removed_input(r, Path::new(&value))? {
             continue;
         }
@@ -473,23 +491,32 @@ fn attempt_stale(r: &Value, a: &Value, last: &Value, version: &Value, archived: 
             || last["id"] != a["id"])
 }
 
-/// Observe only the latest verdict without changing state or returning its history.
-pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
-    let file = review_file(c, r)?;
-    let data = if file.exists() {
-        c.read(&file)?
+// New attempts for pre-revision runs use submission zero. An unnumbered
+// attempt itself is not evidence that it belongs to the current submission.
+fn current_submission(r: &Value, a: &Value) -> bool {
+    let revision = if r["result_revision"].is_null() {
+        Some(0)
     } else {
-        json!({"attempts": []})
+        r["result_revision"].as_u64()
     };
+    revision.is_some() && a["submission"].as_u64() == revision
+}
+
+// Distinguish an unrequested review from a failed request or an older submission.
+fn latest_attempt<'a>(
+    c: &Context,
+    t: &Value,
+    r: &Value,
+    data: &'a Value,
+) -> Result<Option<&'a Value>> {
     let attempts = data["attempts"]
         .as_array()
         .ok_or_else(|| anyhow!("Некорректный журнал ревью"))?;
     let last = attempts.last();
     let revision = r["result_revision"].as_u64();
-    let current_attempt =
-        last.is_some_and(|a| revision.is_some() && a["submission"].as_u64() == revision);
+    let current_attempt = last.is_some_and(|a| current_submission(r, a));
     if !current_attempt {
-        let error_file = file.with_file_name("agent-review-error.json");
+        let error_file = review_file(c, r)?.with_file_name("agent-review-error.json");
         if error_file.exists() {
             let error = c.read(&error_file)?;
             let error_revision = error["submission"].as_u64();
@@ -514,9 +541,22 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
         if r["status"] == "done" && t["agent_review_policy"] == "auto" {
             bail!("Нет данных принятого ревью (legacy)");
         }
-        return Ok(json!({"status": "not_requested"}));
+        return Ok(None);
     }
-    let a = last.expect("current attempt exists");
+    Ok(last)
+}
+
+/// Observe only the latest verdict without changing state or returning its history.
+pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
+    let file = review_file(c, r)?;
+    let data = if file.exists() {
+        c.read(&file)?
+    } else {
+        json!({"attempts": []})
+    };
+    let Some(a) = latest_attempt(c, t, r, &data)? else {
+        return Ok(json!({"status":"not_requested"}));
+    };
     let mut status = s(a, "status").to_owned();
     ensure!(
         [
@@ -557,6 +597,20 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
     if status == "passed" && stale == Some(true) {
         status = "stale".to_owned();
     }
+    let next = if t["status"] == "review"
+        && r["status"] == "review"
+        && (status == "failed" || (t["agent_review_policy"] == "auto" && stale == Some(false)))
+    {
+        let cycles = if status == "changes_requested" {
+            task_automatic_returns(c, r, &data)?
+        } else {
+            0
+        };
+        let failed = json!({"status":"failed"});
+        handoff(c, t, r, if timed_out { &failed } else { a }, cycles)["next"].clone()
+    } else {
+        Value::Null
+    };
     let findings = a["result"]["findings"].as_array();
     let shown = findings
         .into_iter()
@@ -565,16 +619,35 @@ pub fn compact_status(c: &Context, t: &Value, r: &Value) -> Result<Value> {
         .map(crate::core::bounded)
         .collect::<Vec<_>>();
     Ok(
-        json!({"status":status,"id":a["id"],"observed_at":a["finished_at"].as_str().or_else(|| a["created_at"].as_str()),"source":file,
+        json!({"next":next,"status":status,"id":a["id"],"observed_at":a["finished_at"].as_str().or_else(|| a["created_at"].as_str()),"source":file,
             "error": if timed_out { json!("Истёк срок subagent; требуется новый запрос") } else if ["failed", "changes_requested"].contains(&status.as_str()) { crate::core::bounded(if a["conclusion"].is_string() { &a["conclusion"] } else { &a["result"]["conclusion"] }) } else { Value::Null },
             "changes":delta,"retry_reasons":a["retry"]["reasons"],"findings":shown,"findings_truncated":findings.is_some_and(|v| v.len() > 3),"stale":stale,"freshness_error":freshness_error}),
     )
 }
 
 const MAX_AUTOMATIC_RETURNS: usize = 5;
+pub(super) const REQUEST_REVIEW: &str = "Запросить агентское ревью через review-request";
 
-pub fn handoff(c: &Context, a: &Value, cycles: usize) -> Value {
+fn handoff(c: &Context, t: &Value, r: &Value, a: &Value, cycles: usize) -> Value {
+    let states = (s(t, "status"), s(r, "status"));
+    let continuation =
+        !a["continuation_user_requested_at"].is_null() && a["feedback_target_run"] != r["id"];
     let action = match s(a, "status") {
+        _ if matches!(states, ("cancelled", _) | (_, "cancelled")) => "cancelled",
+        _ if matches!(states, ("blocked", _) | (_, "blocked")) => "answer_question",
+        _ if r["status"] == "interrupted" || continuation => "check_continuation",
+        "passed" if states == ("done", "done") && a["stale"] != true => "present_result",
+        _ if !matches!(states, ("review" | "running", "review" | "running")) => "check_state",
+        "failed" | "changes_requested" if !a["feedback_delivered"].is_null() => "continue_revision",
+        "failed" | "changes_requested"
+            if !a["feedback_started"].is_null() && states != ("running", "running") =>
+        {
+            "resume_feedback"
+        }
+        "failed" | "changes_requested" if !a["feedback_started"].is_null() => "deliver_feedback",
+        _ if states != ("review", "review") => "check_state",
+        "pending" | "passed" if a["stale"] == true => "refresh_review",
+        "not_requested" => "request_review",
         "pending" => "run_independent_review",
         "running" => "wait_for_reviewer",
         "passed" if a["stale"] != true => "present_result",
@@ -590,25 +663,44 @@ pub fn handoff(c: &Context, a: &Value, cycles: usize) -> Value {
         "instructions": c.program.join("docs/agent-review.md"),
         "automatic_returns_remaining": MAX_AUTOMATIC_RETURNS.saturating_sub(cycles),
         "next": match action {
+            "request_review" => REQUEST_REVIEW,
+            "cancelled" => "Задача отменена. Сверь сохранённые материалы и состояние очистки.",
+            "answer_question" => "Сверь вопрос запуска в questions.json. После ответа заново проверь состояние ревью и доставку замечаний.",
+            "check_continuation" => "Сверь checkpoint, поручение пользователя и запуск, которому адресовано продолжение. Не отправляй сообщение прежнему исполнителю.",
+            "check_state" => "Сверь статусы задачи и запуска по полному run и docs/agent-review.md.",
+            "resume_feedback" => "Повтори review-feedback для завершения подготовки возврата. Затем проверь доставку.",
+            "continue_revision" => "Возврат доставлен. Сверь прогресс исходного исполнителя до повторного finish.",
+            "deliver_feedback" => "Сверь сохранённый возврат и доставку исходному исполнителю. Подтверди review-feedback --delivered после доставки.",
+            "refresh_review" => "Снимок устарел. Сверь комплект и обнови запрос через review-request до claim.",
+            "wait_for_reviewer" => "Дождись назначенного проверяющего, не запускай второго.",
             "ask_user" if a["stale"] == true => "Замечания устарели. Для возврата нужно отдельное решение пользователя.",
             "ask_user" => "Исчерпаны пять автоматических возвратов. Сверь остаток явного разрешения. Если его нет, предложи один цикл, до согласованного числа циклов или остановку. Каждый разрешённый возврат учти через review-feedback --user-requested.",
             "fix_findings" => "Подготовь review-feedback, подтверди доставку, исправь замечания в том же запуске и повтори finish.",
             "present_result" => "Покажи результат и заключение. Complete выполняется только по поручению пользователя.",
             "report_review_failure" => "Сообщи об ошибке. Возобновление требует отдельного решения пользователя.",
-            _ => "В текущем ходе закрепи pending, запусти свежий независимый subagent без истории переписки и сохрани заключение. Для running дождись назначенного проверяющего. На задачу доступно до пяти автоматических возвратов."
+            _ => "В текущем ходе закрепи pending, запусти свежий независимый subagent без истории переписки и сохрани заключение."
         }
     })
 }
 
-pub fn finish_handoff(c: &Context, r: &Value, a: &Value) -> Result<Value> {
-    Ok(handoff(c, a, task_automatic_returns(c, r, &load(c, r)?)?))
+pub fn finish_handoff(c: &Context, t: &Value, r: &Value, a: &Value) -> Result<Value> {
+    Ok(handoff(
+        c,
+        t,
+        r,
+        a,
+        task_automatic_returns(c, r, &load(c, r)?)?,
+    ))
 }
 
 fn task_automatic_returns(c: &Context, r: &Value, current: &Value) -> Result<usize> {
     let mut count = automatic_returns(current);
     for other in c.runs()? {
         if other["task"] == r["task"] && other["id"] != r["id"] {
-            count += automatic_returns(&load(c, &other)?);
+            let file = review_file(c, &other)?;
+            if file.try_exists()? {
+                count += automatic_returns(&c.read(&file)?);
+            }
         }
     }
     Ok(count)
@@ -773,23 +865,18 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
     );
     c.save(&dest.join("snapshot.json"), &frozen)?;
     let packet = dest.join("packet.md");
-    let temporary = format!(
-        " Используй команду панели с подкомандой `temp-exec --run {} --slot review -- КОМАНДА АРГУМЕНТЫ`. Создавай временный checkout внутри выданного TMPDIR.",
-        s(r, "id")
-    );
+    let history = if changes::prior_findings(data["attempts"].as_array().unwrap()).is_some() {
+        "Открой --section changes и «Повторная проверка» в result.md. Если история недоступна, проверь весь текущий снимок с нуля."
+    } else {
+        ""
+    };
     let packet_text = format!(
         r#"# Независимое ревью
 
-Вход: `{} review-read --run {} --id {id}`. Сверь version и сохранённые инструкции, включая «Объём проверки», «Чтение снимка» и «Состав пакета и проверки» в agent-review.md.
-Начни с карты файлов и разделов. Ограничь вывод пакета и каждой команды,
-читай нужные диапазоны diff, исходников и логов, дочитай обрезанное.
-При повторе открой `--section changes` и раздел «Повторная проверка» в result.md.
-История лишь помогает поиску. При её отсутствии проверь весь текущий снимок с нуля.
-По files/diff/blob/manifest самостоятельно проверь task.goal, все task.acceptance,
-утверждения отчёта, изменения вне замечаний и связанные ветки. При нехватке
-обязательных доказательств верни failed. Материалы не исправляй.{temporary}
+`{} review-read --run {} --id {id}`. Сверь version и сохранённые правила проекта. В agent-review.md прочитай «Объём проверки», «Чтение снимка», «Состав пакета и проверки». {history}
+Самостоятельно проверь task.goal, все task.acceptance, отчёт, изменения и соседние ветки. При сомнении открой полные правила снимка. Не правь материалы. При нехватке обязательных доказательств верни failed.
 
-Верни JSON: version из entry, status (passed|changes_requested|failed), conclusion, findings, suggestions, evidence (непустой список), limitations (списки строк). passed допустим без обязательных замечаний и не означает complete, merge или push.
+Верни JSON с version из entry, status (passed|changes_requested|failed), conclusion и списками строк findings, suggestions, evidence (непустой), limitations. passed допустим без обязательных замечаний и не означает complete, merge или push.
 "#,
         crate::lifecycle::entry_command(c),
         s(r, "id")
@@ -1029,15 +1116,13 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
             );
         }
         if t["agent_review_policy"] == "auto" {
-            view["handoff"] = handoff(
-                c,
-                view["attempts"]
-                    .as_array()
-                    .unwrap()
-                    .last()
-                    .unwrap_or(&Value::Null),
-                task_automatic_returns(c, &r, &data)?,
-            );
+            let not_requested = json!({"status":"not_requested"});
+            let latest = match latest_attempt(c, &t, &r, &view) {
+                Ok(Some(a)) => a,
+                Ok(None) => &not_requested,
+                Err(_) => &Value::Null,
+            };
+            view["handoff"] = handoff(c, &t, &r, latest, task_automatic_returns(c, &r, &data)?);
         }
         return Ok(view);
     }
@@ -1288,7 +1373,7 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
     data["attempts"][index] = a.clone();
     c.save(&review_file(c, &r)?, &data)?;
     if name == "review-conclude" && t["agent_review_policy"] == "auto" {
-        a["handoff"] = handoff(c, &a, task_automatic_returns(c, &r, &data)?);
+        a["handoff"] = handoff(c, &t, &r, &a, task_automatic_returns(c, &r, &data)?);
         let title = match s(&a["handoff"], "action") {
             "present_result" => Some("Готово к приёмке"),
             "report_review_failure" => Some("Сбой агентского ревью"),
@@ -1609,7 +1694,7 @@ fn publication_snapshot(c: &Context, t: &Value, r: &Value) -> Result<Value> {
 pub fn guard_acceptance(c: &Context, t: &Value, r: &Value) -> Result<()> {
     if !r["accepted_review"].is_null() {
         let verified = verify_publication_binding(c, r)?;
-        let current = collect_snapshot(c, t, r, None, Some(&verified))?;
+        let current = collect_snapshot(c, t, r, None, Some(&verified), None)?;
         preflight::check_bound(c, r, &current)?;
         if current["version"] != verified["version"] {
             let data = load(c, r)?;

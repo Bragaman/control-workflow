@@ -29,29 +29,16 @@ description: Создать или изменить задачу контрол�
 control-workflow task-create TASK --project PROJECT --title 'Название' --goal 'Цель' --acceptance 'Критерии' --code --task-kind implementation --complexity normal --profile PROFILE --agent-review-policy auto --compact
 ```
 
-Для работы без изменений отслеживаемых файлов замени `--code` на `--no-code`;
-тип, сложность и профиль в примере замени выбранными значениями. Создание не
-запускает исполнителя: для выбранной пользователем задачи используй control-start.
+Создание не запускает исполнителя. Для запуска используй control-start.
+Код — --code и [git-policy.md](../../docs/git-policy.md), чтение и готовые настройки —
+--no-code. --repo переопределяет репозитории проекта, --depends задаёт зависимости.
+По умолчанию приёмщик user и ревью auto. Делегирование, исключения manual/off и смену
+политики согласуй отдельно. Сверь выбор в ответе, включая model_selection.source.
+Местные ограничения task_policy показывает environment.
 
---code нужен для изменений отслеживаемых файлов репозитория; --no-code —
-для чтения и применения существующих настроек на хост. Повторяемый --repo
-переопределяет репозитории проекта; --depends задаёт зависимости.
-Для --code Git-режим выбери по [git-policy.md](../../docs/git-policy.md).
-Приёмщик по умолчанию user; делегирование требует явного поручения.
-Для новой задачи агентское ревью по умолчанию auto; manual и off задаются
-явно через --agent-review-policy как исключения. Auto не меняет приёмщика.
-
-Редактирование: task-set ID --goal '...' --acceptance '...' --status ready --compact;
-тип/сложность — --task-kind и --complexity; профиль — --profile NAME.
---profile auto возвращает правила политики. Явный профиль сохраняется в задаче;
-причину выбора кратко запиши в плане. Для running/blocked используй
-progress; для вопросов — [questions.md](../../docs/questions.md),
-для interrupt — [recovery.md](../../docs/recovery.md).
-
-Для задачи в backlog или ready без активного запуска замени одну зависимость
-отдельной командой `task-set ID --replace-dependency OLD=NEW`. Сначала сверь
-список через `show tasks ID`. Команда откажет без записи при повторе замены,
-неверном ID, дубликате или цикле через редактируемую задачу.
-
---compact сокращает ответ; полная запись доступна через `show tasks ID`.
-Без флага task-create/task-set сохраняют прежний полный JSON.
+`task-set ID --goal '…' --acceptance '…' --status ready --compact` сохраняет
+пропущенные параметры. --profile auto возвращает выбор по правилам, если разрешён.
+Для running/blocked используй progress, [questions.md](../../docs/questions.md)
+и [recovery.md](../../docs/recovery.md) для interrupt. Для замены зависимости в очереди
+сверь `show tasks ID`, затем отдельно `task-set ID --replace-dependency OLD=NEW`.
+Полная запись доступна без --compact или через show.

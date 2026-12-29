@@ -1,18 +1,22 @@
 use super::*;
 use std::collections::BTreeSet;
 
-// Navigation only. Unlike freshness checks, compare two frozen submissions,
-// including every path and mode change, without consulting the live tree.
-pub(super) fn review_guide(c: &Context, prior: &[Value], current: &Value) -> Value {
-    let mut guide = json!({"version":current["version"], "available":false});
-    let Some(previous) = prior.iter().rev().find(|a| {
+pub(super) fn prior_findings(prior: &[Value]) -> Option<&Value> {
+    prior.iter().rev().find(|a| {
         a["status"] == "changes_requested"
             || (a["status"] == "failed"
                 && !a["feedback_started"].is_null()
                 && a["result"]["findings"]
                     .as_array()
                     .is_some_and(|v| !v.is_empty()))
-    }) else {
+    })
+}
+
+// Navigation only. Unlike freshness checks, compare two frozen submissions,
+// including every path and mode change, without consulting the live tree.
+pub(super) fn review_guide(c: &Context, prior: &[Value], current: &Value) -> Value {
+    let mut guide = json!({"version":current["version"], "available":false});
+    let Some(previous) = prior_findings(prior) else {
         guide["reason"] = json!("no_prior_findings");
         return guide;
     };

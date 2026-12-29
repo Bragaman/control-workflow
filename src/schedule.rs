@@ -251,6 +251,24 @@ fn tick(c: &Context, now: DateTime<Utc>) -> Result<Value> {
                     &mut t,
                     json!({"id":id,"status":"backlog","depends":[],"reviewer":"user","active_run":null,"runs":[],"created_at":store::now(),"updated_at":store::now(),"schedule":v["id"],"scheduled_at":v["history"][i]["scheduled_at"]}),
                 );
+                if c.settings.get("task_policy").is_some() {
+                    let selected = core::profile(c, &t).and_then(|profile| {
+                        crate::policy::check_task(c, &t, &profile)?;
+                        Ok(profile)
+                    });
+                    match selected {
+                        Ok(profile) => core::extend(&mut t, profile),
+                        Err(error) => {
+                            // No task exists. Keep the failed slot, without an overlap claim.
+                            v["history"][i]["task"] = Value::Null;
+                            v["history"][i]["state"] = json!("failed");
+                            v["history"][i]["error"] = json!(error.to_string());
+                            write(c, &v)?;
+                            output.push(json!({"schedule":v["id"],"occurrence":v["history"][i]}));
+                            continue;
+                        }
+                    }
+                }
                 c.save(&p, &t)?;
             }
             let occurrence_task = c.task(&id)?;

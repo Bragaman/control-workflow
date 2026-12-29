@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 
 import test_control as fixture
+from mcp_client import Client
 
 
 class ReviewInputs(unittest.TestCase):
@@ -54,16 +55,20 @@ class ReviewInputs(unittest.TestCase):
         for path in (old, mode):
             path.write_text('original')
         a = self.finish_review('--artifact', str(folder))
+        self.assertNotIn('--section changes', Path(a['packet']).read_text())
         findings = [f'check {i}' for i in range(5)]
         self.conclude(a, 'changes_requested', findings)
         self.review_call('review-feedback', '--id', a['id'])
+        self.assertEqual(self.review_call('review-show')['handoff']['action'], 'deliver_feedback')
         self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        self.assertEqual(self.review_call('review-show')['handoff']['action'], 'continue_revision')
         old.unlink()
         mode.chmod(0o700)
         for i in range(15):
             (folder / str(i)).write_text('added')
         self.report.write_text('## Состояние результата\n\nИсправлено')
         b = self.finish_review('--artifact', str(folder))
+        self.assertIn('--section changes', Path(b['packet']).read_text())
         self.assertIn('changes', self.review_call('review-read')['sections'])
 
         def changes(attempt, **kwargs):
@@ -389,3 +394,194 @@ class ReviewInputs(unittest.TestCase):
         self.assertFalse(wt.exists())
         decisions.write_text('Later edit')
         self.assertFalse(self.latest()['stale'])
+
+    def test_check_only_validates_same_inputs_without_submission(self):
+        self.begin()
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        proof = self.directory / 'proof.txt'
+        proof.write_text('OK')
+        decisions = self.directory / 'user-decisions.md'
+        decisions.write_text('Decision')
+        self.report.write_text('## Состояние результата\n[Proof](proof.txt)')
+        args = dict(run=self.run_id, report=str(self.report), decisions=str(decisions), check_only=True)
+        flags = ['--report', str(self.report), '--decisions', str(decisions)]
+        before = (self.directory / 'state.json').read_bytes()
+        self.assertTrue(client.call('finish', args)[1])
+        self.review_call('finish', *flags, '--check-only', ok=False)
+        flags.extend(['--artifact', str(proof)])
+        check = self.review_call('finish', *flags, '--check-only')
+        self.assertTrue(check['review_inputs_checked'])
+        self.assertFalse(check['submitted'])
+        self.assertEqual(client.call('finish', dict(args, artifact=[str(proof)])), (check, False))
+        self.assertEqual((self.directory / 'state.json').read_bytes(), before)
+        self.assertFalse((self.directory / 'result.md').exists())
+        self.assertFalse((self.directory / 'agent-review.json').exists())
+        self.assertEqual(self.cli('memory-list', '--project', 'lab'), [])
+        proof.write_text('')
+        self.assertEqual(self.review_call('finish', *flags)['agent_review']['status'], 'failed')
+
+    def test_next_step_uses_fresh_verdict_and_never_grants_acceptance(self):
+        self.begin()
+        assignment = (self.directory / 'assignment.md').read_text()
+        self.assertIn('memory-list --project lab', assignment)
+        self.assertIn('запроси worktree', assignment)
+        pending = self.finish_review()
+
+        def summary():
+            return self.cli('run', self.run_id, '--compact')['result_summary']
+
+        self.assertIn('pending', summary()['next_step'])
+        original = self.rules.read_text()
+        self.rules.write_text('Changed')
+        self.assertEqual(self.review_call('review-show')['handoff']['action'], 'refresh_review')
+        self.assertNotIn('pending', summary()['next_step'])
+        self.rules.write_text(original)
+        verdict = self.conclude(pending)
+        self.assertEqual(summary()['next_step'], verdict['handoff']['next'])
+        self.assertEqual(summary()['acceptance']['status'], 'not_accepted')
+        self.rules.write_text('Changed again')
+        self.assertFalse(self.review_call('review-show')['handoff']['ready_for_user'])
+        self.assertNotEqual(summary()['next_step'], verdict['handoff']['next'])
+
+    def assert_handoff(self, action, status=None):
+        shown = self.review_call('review-show', '--latest')
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        self.assertEqual(client.call('review-show', dict(run=self.run_id, latest=True)), (shown, False))
+        step = shown['handoff']
+        self.assertEqual(step['action'], action)
+        self.assertFalse(step['ready_for_user'])
+        self.assertEqual('--delivered' in step['next'], action == 'deliver_feedback')
+        if status:
+            for view in (self.cli('run', self.run_id, '--compact'),
+                         client.call('run', dict(id=self.run_id, compact=True))[0]):
+                summary = view['result_summary']
+                self.assertEqual(summary['review']['status'], status)
+                self.assertEqual(summary['next_step'], step['next'])
+        return step['next']
+
+    def test_review_step_after_manual_to_auto_without_request(self):
+        self.begin('--agent-review-policy', 'manual')
+        self.finish_review()
+        self.cli('task-set', 'task1', '--agent-review-policy', 'auto')
+        step = self.assert_handoff('request_review', 'not_requested')
+        self.assertIn('review-request', step)
+        self.assertFalse((self.directory / 'agent-review.json').exists())
+        self.assertEqual(self.review_call('review-request')['status'], 'pending')
+        self.assert_handoff('run_independent_review', 'pending')
+
+    def test_review_step_stale_failure_still_requires_user_request(self):
+        self.begin()
+        self.conclude(self.finish_review(), 'failed')
+        step = self.assert_handoff('report_review_failure', 'failed')
+        self.rules.write_text('Changed')
+        self.assertTrue(self.latest()['stale'])
+        self.assertEqual(self.assert_handoff('report_review_failure', 'failed'), step)
+        self.assertIn('пользователя', step)
+        self.assertIn('--user-requested', self.review_call('review-request', ok=False)['error'])
+        self.assertEqual(self.review_call('review-request', '--user-requested')['status'], 'pending')
+
+    def test_review_step_snapshot_error_is_not_an_unrequested_review(self):
+        self.begin()
+        missing = self.root / 'missing'
+        self.assertEqual(self.finish_review('--artifact', str(missing))['status'], 'failed')
+        missing.write_text('Restored')
+        self.assert_handoff('report_review_failure')
+        summary = self.cli('run', self.run_id, '--compact')['result_summary']
+        self.assertEqual(summary['review']['status'], 'unknown')
+        self.assertIn('Не удалось запросить ревью', summary['review']['error'])
+
+    def test_interrupted_feedback_does_not_target_old_worker(self):
+        self.begin()
+        a = self.finish_review()
+        self.conclude(a, 'changes_requested', ['Fix'])
+        self.cli('task-set', 'task1', '--status', 'ready')
+        saved = self.review_call('review-feedback', '--id', a['id'], '--user-requested')
+        self.assertIsNone(saved['feedback_target_run'])
+        self.assert_handoff('check_continuation')
+        self.assertEqual(self.cli('show', 'tasks', 'task1')['status'], 'ready')
+        self.env.update(FAKE_LIVE='1', FAKE_AUTO_ASSIGNMENT='1')
+        opened = self.cli('open', 'task1')[0]
+        self.assertEqual((opened['action'], opened['run']), ('recovered', self.run_id))
+        self.assert_handoff('check_continuation')
+        self.assertEqual(self.review_call('review-feedback', '--id', a['id'])['feedback_message'],
+                         saved['feedback_message'])
+
+    def test_feedback_handoff_waits_for_answer(self):
+        self.begin()
+        a = self.finish_review()
+        self.conclude(a, 'changes_requested', ['Fix'])
+        self.review_call('review-feedback', '--id', a['id'])
+        self.review_call('block', '--question', 'Как продолжить?', '--checkpoint', 'Сохранено')
+        self.assert_handoff('answer_question')
+        self.cli('answer', 'task1', '--text', 'Продолжай')
+        self.assert_handoff('deliver_feedback')
+        self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        self.assert_handoff('continue_revision')
+
+    def test_feedback_handoff_repairs_partial_transition_before_delivery(self):
+        self.begin()
+        a = self.finish_review()
+        self.conclude(a, 'changes_requested', ['Fix'])
+        task = self.root / 'tasks/task1.json'
+        before = task.read_bytes()
+        self.review_call('review-feedback', '--id', a['id'])
+        task.write_bytes(before)
+        self.assert_handoff('resume_feedback')
+        self.review_call('review-feedback', '--id', a['id'])
+        self.assert_handoff('deliver_feedback')
+
+    def cancelled_handoff(self, verdict):
+        self.begin()
+        a = self.finish_review()
+        if verdict != 'pending':
+            self.conclude(a, verdict, ['Fix'] if verdict == 'changes_requested' else [])
+        self.cli('task-set', 'task1', '--status', 'cancelled')
+        self.assert_handoff('cancelled')
+
+    def test_cancelled_handoff_pending(self):
+        self.cancelled_handoff('pending')
+
+    def test_cancelled_handoff_changes(self):
+        self.cancelled_handoff('changes_requested')
+
+    def test_cancelled_handoff_passed(self):
+        self.cancelled_handoff('passed')
+
+    def test_legacy_revision_zero_handoff_is_consistent(self):
+        self.begin('--agent-review-policy', 'manual')
+        self.finish_review()
+        state = self.directory / 'state.json'
+        record = json.loads(state.read_text())
+        record.pop('result_revision')
+        state.write_text(json.dumps(record))
+        self.cli('task-set', 'task1', '--agent-review-policy', 'auto')
+        a = self.review_call('review-request')
+        self.assertEqual(a['submission'], 0)
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        for status, action in [('pending', 'run_independent_review'), ('running', 'wait_for_reviewer')]:
+            if status == 'running':
+                self.review_call('review-claim', '--id', a['id'], '--actor', 'independent')
+            shown = self.review_call('review-show')
+            self.assertEqual(shown['handoff']['action'], action)
+            self.assertEqual(client.call('review-show', dict(run=self.run_id)), (shown, False))
+            for view in (self.cli('run', self.run_id, '--compact'),
+                         client.call('run', dict(id=self.run_id, compact=True))[0]):
+                self.assertEqual(view['result_summary']['review']['status'], status)
+        self.conclude(a)
+        self.assertTrue(self.review_call('review-show')['handoff']['ready_for_user'])
+        record['result_revision'] = 1
+        state.write_text(json.dumps(record))
+        self.assertFalse(self.review_call('review-show')['handoff']['ready_for_user'])
+        summary = self.cli('run', self.run_id, '--compact')['result_summary']
+        self.assertEqual(summary['review']['status'], 'unknown')
+
+    def test_preview_includes_future_result_once(self):
+        self.begin()
+        result = self.directory / 'result.md'
+        args = ['--report', str(self.report), '--artifact', str(result)]
+        self.assertTrue(self.review_call('finish', *args, '--check-only')['review_inputs_checked'])
+        self.assertFalse(result.exists())
+        self.assertEqual(self.review_call('finish', *args)['agent_review']['status'], 'pending')

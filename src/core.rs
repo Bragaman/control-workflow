@@ -184,7 +184,7 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
     let current = t["active_run"] == r["id"];
     let status = s(r, "status");
     let cancelled = current && status == "cancelled" && t["status"] == "cancelled";
-    let review = if !current && ["review", "done", "cancelled"].contains(&status) {
+    let mut review = if !current && ["review", "done", "cancelled"].contains(&status) {
         json!({"status":"unknown","error":"Задача уже связана с другим запуском; актуальность прежнего ревью требует отдельной проверки"})
     } else if ["review", "done", "cancelled"].contains(&status) {
         review::compact_status(c, &t, r)
@@ -305,6 +305,7 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
     }
     let cancelled_inflight_publication =
         cancelled && ["pending", "running"].contains(&publication_recorded);
+    let review_next = review.as_object_mut().unwrap().remove("next");
     let next = if status == "blocked" {
         "Ответить на вопрос запуска"
     } else if ["launch_failed", "interrupted"].contains(&status) {
@@ -320,15 +321,19 @@ pub(crate) fn compact_summary(c: &Context, r: &Value) -> Result<Value> {
         && review["status"] == "changes_requested"
     {
         "Согласовать с пользователем возврат по устаревшим замечаниям через review-feedback --user-requested"
-    } else if status == "review" && review["stale"] == true {
+    } else if status == "review" && review["stale"] == true && review["status"] != "failed" {
         "Сверить состояние ревьюера и подготовить актуальное ревью"
+    } else if let Some(next) = review_next.as_ref().and_then(Value::as_str)
+        && blockers.iter().all(|b| b["source"] == "agent-review.json")
+    {
+        next
     } else if !blockers.is_empty() {
         "Разобрать действующее препятствие по подробностям запуска"
     } else if status == "review"
         && review["status"] == "not_requested"
         && t["agent_review_policy"] == "auto"
     {
-        "Запросить агентское ревью"
+        review::REQUEST_REVIEW
     } else if status == "review" {
         "Передать результат назначенному приёмщику"
     } else if status == "done" {
@@ -452,7 +457,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
     let id = s(a, "id");
     match name {
         "environment" => Ok(
-            json!({"build":crate::shipping::build_info(),"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"model_policy":c.settings["model_policy_origin"],"model_policy_enabled":c.settings["model_policy_enabled"],"model_profiles":c.settings["resolved_model_policy"],"adapter":c.settings["adapter"],"git_mode":c.settings["git_mode"],"documents":(["worker.md","planning.md","git-policy.md","recovery.md"].into_iter().map(|n|(n,c.program.join("docs").join(n))).collect::<std::collections::BTreeMap<_,_>>())}),
+            json!({"build":crate::shipping::build_info(),"program_root":c.program,"state_root":c.root,"bindings_root":c.bindings,"config":c.config,"task_policy":c.settings["task_policy"],"model_policy":c.settings["model_policy_origin"],"model_policy_enabled":c.settings["model_policy_enabled"],"model_profiles":c.settings["resolved_model_policy"],"adapter":c.settings["adapter"],"git_mode":c.settings["git_mode"],"documents":(["worker.md","planning.md","git-policy.md","recovery.md"].into_iter().map(|n|(n,c.program.join("docs").join(n))).collect::<std::collections::BTreeMap<_,_>>())}),
         ),
         "project-create" => {
             ensure!(id != "shared", "ID shared зарезервирован для общей памяти");
@@ -526,6 +531,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 t["profile_source"] = json!("rule");
             }
             let p = profile(c, &t)?;
+            crate::policy::check_task(c, &t, &p)?;
             extend(&mut t, p);
             c.save(&file, &t)?;
             Ok(task_response(t, a["compact"] == true))
@@ -583,6 +589,7 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
                 t["profile_source"] = json!("task");
             }
             let p = profile(c, &t)?;
+            crate::policy::check_task(c, &t, &p)?;
             extend(&mut t, p);
             if was_review && t["status"] != "review" {
                 let mut r = c.current(&t, s(&t, "active_run"))?;
@@ -979,7 +986,12 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             Ok(json!({"run":run,"status":"blocked","notification":event}))
         }
         "finish" => {
-            review::guard_prior_verdicts(c, &r)?;
+            let check_only = a["check_only"]
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("check_only должен быть boolean"))?;
+            if !check_only {
+                review::guard_prior_verdicts(c, &r)?;
+            }
             let source = Path::new(s(a, "report"));
             let report = fs::read_to_string(source)?;
             ensure!(
@@ -988,7 +1000,9 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             );
             let result_file = dir.join("result.md");
             let report = relocate(&report, source, &result_file)?;
-            store::atomic(&result_file, report.as_bytes())?;
+            if !check_only {
+                store::atomic(&result_file, report.as_bytes())?;
+            };
             if !a["artifact"].is_null() {
                 r["review_artifacts"] = json!(
                     strings(&a["artifact"])
@@ -1029,6 +1043,9 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             confirm_worker_start(&mut r);
             r["result_revision"] = json!(r["result_revision"].as_u64().unwrap_or(0) + 1);
             review::validate_artifacts(c, &r)?;
+            if check_only {
+                return review::check_submission(c, &t, &r, &report);
+            }
             let mut entry = json!({"project":t["project"],"run":run,"kind":"work",
                 "title":format!("{}: выполненная работа", s(&t,"title")),
                 "origin":"finish","submission":r["result_revision"]});
@@ -1052,7 +1069,7 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             }
             let mut result = json!({"task":t["id"],"status":"review"});
             if t["agent_review_policy"] == "auto" {
-                result["handoff"] = review::finish_handoff(c, &r, &agent_review)?;
+                result["handoff"] = review::finish_handoff(c, &t, &r, &agent_review)?;
                 if agent_review["status"] == "failed" {
                     notification(
                         c,

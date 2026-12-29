@@ -1,5 +1,6 @@
 """Saved plans, task context and delivery boundaries across real CLI/MCP calls."""
 import hashlib
+import json
 from pathlib import Path
 import unittest
 
@@ -105,3 +106,29 @@ class TaskHandoffTests(unittest.TestCase):
         self.assertFalse(self.cli("review-show", "--run", run["id"])["attempts"][-1]["stale"])
         self.cli("task-set", "task1", "--expected-result", "Implementation")
         self.assertTrue(self.cli("review-show", "--run", run["id"])["attempts"][-1]["stale"])
+
+    def test_foreign_active_run_cannot_supply_history_or_receive_open(self):
+        self.create()
+        run = self.start()
+        self.cli('project-create', 'other', '--name', 'Second')
+        self.cli('task-create', 'second', '--project', 'other', '--title', 'Task',
+                 '--goal', 'Check', '--acceptance', 'OK')
+        path = self.root / 'tasks/second.json'
+        task = json.loads(path.read_text())
+        task['active_run'] = run['id']
+        path.write_text(json.dumps(task))
+        state = self.root / 'runs' / run['id'] / 'state.json'
+        before = state.read_bytes()
+        for cmd in ['open', 'start']:
+            error = self.cli(cmd, 'second', ok=False)
+            self.assertNotIn(run['id'], json.dumps(error))
+            if cmd == 'open':
+                self.assertNotIn('cwd', error[0])
+            self.assertEqual(state.read_bytes(), before)
+            self.assertEqual(json.loads(path.read_text()), task)
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        response, failed = client.call('open', dict(ids=['second']))
+        self.assertTrue(failed)
+        self.assertNotIn(run['id'], json.dumps(response))
+        self.assertNotIn('cwd', response[0])

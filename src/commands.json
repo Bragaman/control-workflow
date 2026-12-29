@@ -1447,6 +1447,17 @@
     "about": "Сохранить отчёт и передать в review. При auto сразу провести независимое ревью через subagent до итогового ответа. На задачу доступны пять автоматических возвратов по всем запускам. Приёмка остаётся пользователю.",
     "options": [
       {
+        "name": "check_only",
+        "flags": ["--check-only"],
+        "help": "Проверить отчёт и комплект ревью без сдачи и записи результата.",
+        "default": false,
+        "required": false,
+        "boolean": true,
+        "multiple": false,
+        "integer": false,
+        "choices": null
+      },
+      {
         "name": "run",
         "flags": [
           "--run"

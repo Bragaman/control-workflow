@@ -89,6 +89,28 @@ fn validate(p: &Value, adapter: &str) -> Result<()> {
 }
 
 pub fn load(settings: &mut Value, config: Option<&Path>, local: &Value) -> Result<()> {
+    if let Some(policy) = local.get("task_policy") {
+        keys(
+            policy,
+            &["explicit_selection", "user_only", "allowed_review_policies"],
+            "task_policy",
+        )?;
+        for key in ["explicit_selection", "user_only"] {
+            ensure!(
+                policy.get(key).is_none_or(Value::is_boolean),
+                "task_policy.{key}: нужен boolean"
+            );
+        }
+        if let Some(allowed) = policy.get("allowed_review_policies") {
+            ensure!(
+                allowed.as_array().is_some_and(|items| !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|v| matches!(v.as_str(), Some("auto" | "manual" | "off")))),
+                "task_policy.allowed_review_policies: нужен непустой список из auto, manual, off"
+            );
+        }
+    }
     let selected = local.get("model_policy");
     ensure!(
         selected.is_none() || selected.is_some_and(Value::is_string),
@@ -205,6 +227,44 @@ pub fn check_reuse(requested: Option<&Value>, run: &Value) -> Result<()> {
             run["profile"],
             run["model"],
             run["reasoning_effort"]
+        );
+    }
+    Ok(())
+}
+
+// Check presence before CLI/MCP defaults make omissions indistinguishable.
+pub fn check_create_fields(c: &Context, supplied: impl Fn(&str) -> bool) -> Result<()> {
+    if c.settings["task_policy"]["explicit_selection"] == true {
+        for field in ["task_kind", "complexity", "profile", "agent_review_policy"] {
+            ensure!(supplied(field), "task_policy: явно укажите {field}");
+        }
+    }
+    Ok(())
+}
+
+pub fn check_task(c: &Context, task: &Value, selection: &Value) -> Result<()> {
+    let policy = &c.settings["task_policy"];
+    if policy["explicit_selection"] == true {
+        ensure!(
+            task["task_kind"].is_string()
+                && task["complexity"].is_string()
+                && matches!(s(selection, "profile_source"), "task" | "run")
+                && selection["profile"].is_string()
+                && task["agent_review_policy"].is_string(),
+            "task_policy: нужны тип, сложность, именованный профиль и политика ревью. Сверьте задачу перед новым запуском"
+        );
+    }
+    if policy["user_only"] == true {
+        ensure!(
+            task["reviewer"] == "user",
+            "task_policy: приёмщик только user"
+        );
+    }
+    if let Some(allowed) = policy["allowed_review_policies"].as_array() {
+        let review = task["agent_review_policy"].as_str().unwrap_or("manual");
+        ensure!(
+            allowed.iter().any(|v| v == review),
+            "task_policy: политика ревью {review} не разрешена"
         );
     }
     Ok(())

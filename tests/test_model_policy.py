@@ -244,3 +244,78 @@ os.execv(sys.argv[2], [sys.argv[2], '_launch', record['id']])
                 'environment'], env=self.env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result.stdout)
             self.assertFalse(state.exists())
+
+    def test_explicit_selection_before_defaults_and_new_launch_policy(self):
+        self.create('old', '--no-code', '--agent-review-policy', 'manual')
+        policy = dict(explicit_selection=True, user_only=True, allowed_review_policies=['auto'])
+        self.policy_config(task_policy=policy)
+        self.assertEqual(self.cli('environment')['task_policy'], policy)
+        client = Client(fixture.BINARY, env=self.env)
+        self.addCleanup(client.close)
+        base = dict(id='strict', title='Research', project='lab', goal='Check', acceptance='OK')
+        fields = dict(task_kind='implementation', complexity='normal', profile='sol', agent_review_policy='auto')
+        for missing in fields:
+            args = {k: v for k, v in fields.items() if k != missing}
+            flags = [arg for k, v in {**base, **args}.items() if k != 'id'
+                     for arg in ('--' + k.replace('_', '-'), v)]
+            self.assertIn(missing, self.cli('task-create', 'strict', *flags, ok=False)['error'])
+            err, failed = client.call('task-create', {**base, **args})
+            self.assertTrue(failed)
+            self.assertIn(missing, err['error'])
+        for delta in [dict(profile='auto'), dict(agent_review_policy='off'), dict(complexity=None)]:
+            self.assertTrue(client.call('task-create', {**base, **fields, **delta})[1])
+        self.assertFalse((self.root / 'tasks/strict.json').exists())
+        created, failed = client.call('task-create', {**base, **fields})
+        self.assertFalse(failed, created)
+        self.assertEqual(created['profile_source'], 'task')
+        original = (self.root / 'tasks/strict.json').read_bytes()
+        self.cli('task-set', 'strict', '--reviewer', 'delegate', ok=False)
+        self.assertTrue(client.call('task-set', dict(id='strict', agent_review_policy='manual'))[1])
+        self.assertEqual((self.root / 'tasks/strict.json').read_bytes(), original)
+        self.cli('start', 'old', '--profile', 'sol', ok=False)
+        self.assertTrue(client.call('open', dict(ids=['old'], profile='sol'))[1])
+        self.assertIsNone(self.cli('show', 'tasks', 'old')['active_run'])
+        self.cli('task-set', 'old', '--agent-review-policy', 'auto', '--profile', 'sol')
+        run = self.wait_run(self.cli('open', 'old', '--profile', 'terra')[0]['run'])
+        self.assertEqual(run['profile_source'], 'run')
+        self.assertEqual(run['profile'], 'terra')
+        self.policy_config(task_policy=dict(allowed_review_policies=['manual']))
+        self.cli('open', 'old', ok=False)  # Absent worker would require a new launch.
+        live = {**self.env, 'FAKE_LIVE': '1', 'FAKE_AUTO_ASSIGNMENT': '1'}
+        self.assertEqual(self.cli('open', 'old', env=live)[0]['run'], run['id'])
+        self.cli('open', 'strict', ok=False)
+        self.assertIsNone(self.cli('show', 'tasks', 'strict')['active_run'])
+
+    def test_invalid_task_policy_is_rejected(self):
+        for bad in [{'explicit_selection': 1}, {'user_only': 'yes'}, {'typo': True},
+                    {'allowed_review_policies': []}, {'allowed_review_policies': ['typo']}]:
+            self.policy_config(task_policy=bad)
+            self.assertIn('task_policy', self.cli('environment', ok=False)['error'])
+
+    def test_schedule_cannot_create_task_outside_current_policy(self):
+        from datetime import datetime, timedelta, timezone
+        self.create('old', '--no-code', '--agent-review-policy', 'off')
+        due = datetime.now(timezone.utc) - timedelta(minutes=2)
+        day = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'][due.weekday()]
+        self.cli('schedule-create', 'daily', '--template', 'old', '--days', day,
+                 '--time', due.strftime('%H:%M'), '--timezone', 'UTC')
+        path = self.root / 'schedules/daily.json'
+        record = json.loads(path.read_text())
+        record['cursor'] = (due - timedelta(minutes=2)).isoformat()
+        path.write_text(json.dumps(record))
+        self.policy_config(task_policy=dict(allowed_review_policies=['auto']))
+        occurrence = self.cli('schedule-tick')['items'][0]['occurrence']
+        self.assertEqual(occurrence['state'], 'failed')
+        self.assertIn('task_policy', occurrence['error'])
+        self.assertFalse(list((self.root / 'tasks').glob('rec-*.json')))
+        self.assertEqual(self.cli('schedule-tick')['items'], [])
+        self.policy_config(task_policy=dict(allowed_review_policies=['off']))
+        self.assertEqual(self.cli('schedule-tick')['items'], [])
+        record = json.loads(path.read_text())
+        record['history'][0]['scheduled_at'] = (due - timedelta(days=7)).isoformat()
+        record['cursor'] = (due - timedelta(minutes=2)).isoformat()
+        path.write_text(json.dumps(record))
+        next_due = self.cli('schedule-tick')['items'][0]['occurrence']
+        self.assertEqual(next_due['state'], 'started')
+        self.wait_run(next_due['run'])
+        self.assertEqual(self.cli('schedule-tick')['items'], [])

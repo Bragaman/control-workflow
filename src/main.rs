@@ -11,6 +11,9 @@ fn main() {
             control_workflow::external::seal_launcher_fd()?;
         }
         let context = Context::load(&matches)?;
+        if let Some(create) = matches.subcommand_matches("task-create") {
+            control_workflow::policy::check_create_fields(&context, |k| create.contains_id(k))?;
+        }
         let (name, values) = args::values(&matches)?;
         if name == "temp-exec" {
             std::process::exit(control_workflow::run_temp::execute(

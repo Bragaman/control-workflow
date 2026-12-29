@@ -108,7 +108,13 @@ fn dispatch(c: &Context, v: &Value, initialized: &mut bool) -> Option<Value> {
                 return Some(rpc_error(id, -32602, "Неизвестный tool"));
             }
             let a = v["params"].get("arguments").cloned().unwrap_or(json!({}));
-            match args::defaults(name, a).and_then(|a| core::execute(c, name, &a)) {
+            let result = (|| {
+                if name == "task-create" {
+                    crate::policy::check_create_fields(c, |k| !a[k].is_null())?;
+                }
+                core::execute(c, name, &args::defaults(name, a)?)
+            })();
+            match result {
                 Ok(value) => {
                     let is_error = ["open", "restore", "complete", "git-publish"].contains(&name)
                         && lifecycle::failure(&value);

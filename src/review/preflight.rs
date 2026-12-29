@@ -5,21 +5,33 @@ use std::collections::{BTreeMap, BTreeSet};
 // Inspect the same report bytes as the candidate. A link is not permission to
 // capture its target. In particular a symlink blob only proves the link itself.
 pub(super) fn check(c: &Context, r: &Value, snapshot: &Value) -> Result<()> {
-    check_inputs(c, r, snapshot, false)
+    check_inputs(c, r, snapshot, false, None)
 }
 
 // Called only after verify_publication_binding has checked the original blobs,
 // version, accepted review and Git publication. Git can already have removed
 // some worktrees when recovering an interrupted cleanup.
 pub(super) fn check_bound(c: &Context, r: &Value, current: &Value) -> Result<()> {
-    check_inputs(c, r, current, true)
+    check_inputs(c, r, current, true, None)
 }
 
-fn check_inputs(c: &Context, r: &Value, snapshot: &Value, bound: bool) -> Result<()> {
+pub(super) fn check_inputs(
+    c: &Context,
+    r: &Value,
+    snapshot: &Value,
+    bound: bool,
+    preview: Option<&str>,
+) -> Result<()> {
     let dir = c.run_file(s(r, "id"))?.parent().unwrap().to_path_buf();
     let result = dir.join("result.md");
+    let stored;
+    let report = if let Some(text) = preview {
+        text
+    } else {
+        stored = fs::read_to_string(&result)?;
+        &stored
+    };
     let files = &snapshot["manifest"]["files"];
-    let report = fs::read_to_string(&result)?;
     ensure!(
         files[result.to_string_lossy().as_ref()]["sha256"] == digest(report.as_bytes()),
         "Отчёт изменился во время проверки комплекта"
@@ -60,7 +72,7 @@ fn check_inputs(c: &Context, r: &Value, snapshot: &Value, bound: bool) -> Result
         }
     }
     let run_root = location(&dir)?;
-    core::map_markdown_links(&report, |link| {
+    core::map_markdown_links(report, |link| {
         let target = link
             .trim_matches(['<', '>'])
             .split(['?', '#'])
@@ -121,6 +133,9 @@ fn check_inputs(c: &Context, r: &Value, snapshot: &Value, bound: bool) -> Result
     }
     let mut missing = vec![];
     for path in required {
+        if preview.is_some() && path == result && !report.is_empty() {
+            continue;
+        }
         let resolved = location(&path)?;
         let Some(expected) = included.get(&resolved) else {
             missing.push(path.display().to_string());
@@ -138,7 +153,7 @@ fn check_inputs(c: &Context, r: &Value, snapshot: &Value, bound: bool) -> Result
     }
     ensure!(
         missing.is_empty(),
-        "Неполный комплект доказательств: {}. Проверьте непустые файлы и добавьте их через review-request --artifact PATH. Используйте неизменяемые копии без секретов.",
+        "Неполный комплект доказательств: {}. Проверьте непустые файлы и добавьте их через finish или review-request с --artifact PATH. Используйте неизменяемые копии без секретов.",
         missing.join(", ")
     );
     Ok(())

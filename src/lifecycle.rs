@@ -569,6 +569,7 @@ fn start_task(
     let c = &selected_context;
     crate::review::guard_restart(c, &t)?;
     let run_profile = core::profile_for_run(c, &t, requested)?;
+    crate::policy::check_task(c, &t, &run_profile)?;
     if freehand::selected(&c.settings) {
         freehand::validate(&run_profile)?;
     }
@@ -586,6 +587,7 @@ fn start_task(
     let ns = c.new_namespace()?;
     let mut previous = if let Some(id) = t["active_run"].as_str().map(str::to_owned) {
         let mut r = c.read(&c.run_file(&id)?)?;
+        check_run_owner(&t, &r, &id)?;
         // Old launchers journalled a parent creation before even reading the
         // saved binding. Only this precise read failure proves no create/open
         // was sent; ambiguous creation failures must keep their journal.
@@ -869,6 +871,8 @@ pub fn reconcile_launcher(c: &Context, r: &mut Value) -> Result<()> {
 }
 fn summary(c: &Context, t: &Value, r: Option<&Value>, action: &str) -> Result<Value> {
     let mut v = json!({"task":t["id"],"title":t["title"],"status":t["status"],"goal":t["goal"],"action":action});
+    v["reviewer"] = t["reviewer"].clone();
+    v["agent_review_policy"] = json!(t["agent_review_policy"].as_str().unwrap_or("manual"));
     let dir = if let Some(r) = r {
         extend(&mut v, core::run_context(r));
         v["adapter"] = r["adapter"].clone();
@@ -944,6 +948,16 @@ fn check_executor(executor: Option<&str>, r: &Value) -> Result<()> {
     );
     Ok(())
 }
+fn check_run_owner(t: &Value, r: &Value, id: &str) -> Result<()> {
+    ensure!(
+        r["task"] == t["id"]
+            && r["id"] == id
+            && (r["project"].is_null() || r["project"] == t["project"]),
+        "Предыдущий запуск не соответствует задаче и проекту"
+    );
+    Ok(())
+}
+
 fn open_one(
     c: &Context,
     id: &str,
@@ -958,6 +972,9 @@ fn open_one(
         .as_str()
         .map(|id| c.read(&c.run_file(id)?))
         .transpose()?;
+    if let Some(run) = &r {
+        check_run_owner(&t, run, s(&t, "active_run"))?;
+    }
     if let Some(r) = &mut r
         && r["adapter"] == hc::ADAPTER
         && r["restore_open"] == false
@@ -1166,6 +1183,7 @@ pub fn open(c: &Context, a: &Value) -> Result<Value> {
                     }
                     if let Some(run) = t["active_run"].as_str()
                         && let Ok(r) = c.read(&c.run_file(run)?)
+                        && check_run_owner(&t, &r, run).is_ok()
                     {
                         extend(&mut v, core::run_context(&r));
                         extend(
@@ -1746,7 +1764,7 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
             String::new()
         };
         format!(
-            "{}\nВосстановление с checkpoint.md — по worker.md.{}",
+            "{}\nСначала checkpoint.md, затем state.json, questions.json, progress.md, result.md при наличии. Сверь решения с планом.{}",
             old_dir.display(),
             feedback
         )
@@ -1771,8 +1789,24 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
     } else {
         "При отсутствии плана составь, покажи и сохрани его по worker.md."
     };
+    let scope = match t["code"].as_bool() {
+        Some(true) if r["worktrees"].as_array().is_some_and(|w| !w.is_empty()) => {
+            "Правки только в указанных деревьях."
+        }
+        Some(false) => "Без правок репозитория. До правок запроси worktree.",
+        _ => "Сверь область и worktree по полным правилам до правок.",
+    };
+    let review = match t["agent_review_policy"].as_str() {
+        Some("auto") => {
+            "До finish — комплект и передача по agent-review.md, затем сразу независимый subagent."
+        }
+        Some("off") => "Не запускай ревью. При обязательном preapply обратись к пользователю.",
+        Some("manual") | None => "Сверь комплект до finish. Ревью ведёт управляющий по поручению.",
+        _ => "Сверь полные правила agent-review.md и политику до сдачи.",
+    };
+    let project = store::ident(s(t, "project"))?;
     Ok(format!(
-        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}{context}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}.\n\nДо работы прочитай {}. Если актуальный контракт этого экземпляра уже целиком в текущем окне, используй его. После сжатия, обрезания или смены версии восстанови нужный текст.\nПлан: {}. {plan}\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
+        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}{context}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}. {scope}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}. {review}\n\nДо работы прочитай {}. Память при необходимости: memory-list --project {project} --query 'тема' --limit 10 (включает shared).\nПлан: {}. {plan}\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
         s(t, "id"),
         s(t, "title"),
         s(t, "goal"),
