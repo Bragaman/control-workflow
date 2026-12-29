@@ -1806,8 +1806,61 @@
         "multiple": false,
         "boolean": false,
         "integer": false
+      },
+      {
+        "name": "replaces",
+        "flags": [
+          "--replaces"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false,
+        "help": "ID полностью заменяемой записи"
+      },
+      {
+        "name": "clarifies",
+        "flags": [
+          "--clarifies"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false,
+        "help": "ID уточняемой записи"
+      },
+      {
+        "name": "scope",
+        "flags": [
+          "--scope"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false,
+        "help": "Область действия уточнения"
+      },
+      {
+        "name": "change",
+        "flags": [
+          "--change"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false,
+        "help": "Что изменилось"
       }
-    ]
+    ],
+    "about": "Добавить запись. Для связи в том же проекте укажите replaces или clarifies, change и для уточнения scope."
   },
   {
     "name": "memory-list",
@@ -1859,8 +1912,35 @@
         "multiple": false,
         "boolean": false,
         "integer": true
+      },
+      {
+        "name": "submissions",
+        "flags": [
+          "--submissions"
+        ],
+        "required": false,
+        "default": null,
+        "choices": null,
+        "multiple": false,
+        "boolean": false,
+        "integer": false,
+        "help": "Все сдачи запуска в указанном проекте, от последней к первой"
+      },
+      {
+        "name": "all_versions",
+        "flags": [
+          "--all-versions"
+        ],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false,
+        "help": "Прежняя выдача без группировки и связанных записей"
       }
-    ]
+    ],
+    "about": "Поиск по тексту или ID с изменениями. С limit сдачи сгруппированы, all_versions возвращает исходные строки."
   },
   {
     "name": "notifications",

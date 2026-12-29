@@ -1,7 +1,7 @@
 use crate::{
     args::{s, strings, subset},
     config::{Context, location},
-    external, git, lifecycle, review,
+    external, git, lifecycle, memory, review,
     store::{self, key, now},
 };
 use anyhow::{Result, bail, ensure};
@@ -824,76 +824,8 @@ fn execute_simple(c: &Context, name: &str, a: &Value) -> Result<Value> {
             accept(c, &mut t, &mut r, s(a, "by"), s(a, "note"))?;
             Ok(t)
         }
-        "memory-add" => {
-            let project = s(a, "project");
-            if project != "shared" {
-                c.read(&c.path("projects", project)?)?;
-            }
-            if let Some(run) = a["run"].as_str() {
-                let r = c.read(&c.run_file(run)?)?;
-                c.current(&c.task(s(&r, "task"))?, run)?;
-                ensure!(
-                    project == "shared" || r["project"] == project,
-                    "Проект не совпадает с запуском"
-                );
-            }
-            let content = if let Some(file) = a["file"].as_str() {
-                fs::read_to_string(file)?
-            } else {
-                s(a, "text").into()
-            };
-            let file = memory_write(
-                c,
-                project,
-                s(a, "title"),
-                &content,
-                s(a, "kind"),
-                a["run"].as_str(),
-                a["file"].as_str().map(Path::new),
-            )?;
-            Ok(json!({"file":file}))
-        }
-        "memory-list" => {
-            let project = store::ident(s(a, "project"))?;
-            let mut projects = vec!["shared"];
-            if project != "shared" {
-                projects.push(project);
-            }
-            let query = crate::casefold::fold(s(a, "query"));
-            let mut rows = vec![];
-            for p in projects {
-                for f in store::json_files(&c.root.join("memory").join(p))? {
-                    let m = c.read(&f)?;
-                    if query.is_empty()
-                        || crate::casefold::fold(&format!(
-                            "{} {}",
-                            s(&m, "title"),
-                            fs::read_to_string(c.root.join(s(&m, "file")))?
-                        ))
-                        .contains(&query)
-                    {
-                        rows.push(m);
-                    }
-                }
-            }
-            if let Some(limit) = a["limit"].as_u64() {
-                rows.sort_by(|a, b| {
-                    (s(b, "created_at"), s(b, "id")).cmp(&(s(a, "created_at"), s(a, "id")))
-                });
-                let offset = a["offset"].as_u64().unwrap_or(0);
-                let total = rows.len() as u64;
-                let items = rows
-                    .into_iter()
-                    .skip(offset as usize)
-                    .take(limit as usize)
-                    .collect::<Vec<_>>();
-                let mut result = json!({"total":total,"next_offset":if offset.saturating_add(limit)<total{Some(offset+limit)}else{None}});
-                result["items"] = Value::Array(items);
-                Ok(result)
-            } else {
-                Ok(Value::Array(rows))
-            }
-        }
+        "memory-add" => memory::add(c, a),
+        "memory-list" => memory::list(c, a),
         "notifications" => Ok(Value::Array(
             store::json_files(&c.root.join("notifications"))?
                 .iter()
@@ -1057,15 +989,6 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             let result_file = dir.join("result.md");
             let report = relocate(&report, source, &result_file)?;
             store::atomic(&result_file, report.as_bytes())?;
-            memory_write(
-                c,
-                s(&t, "project"),
-                &format!("{}: выполненная работа", s(&t, "title")),
-                &report,
-                "work",
-                Some(run),
-                Some(&result_file),
-            )?;
             if !a["artifact"].is_null() {
                 r["review_artifacts"] = json!(
                     strings(&a["artifact"])
@@ -1074,6 +997,7 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
                         .collect::<Result<Vec<_>>>()?
                 );
             }
+            let mut decisions = None;
             if let Some(file) = a["decisions"].as_str() {
                 let text = fs::read_to_string(file)?;
                 if !text.trim().is_empty() {
@@ -1091,15 +1015,7 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
                         }
                         r["review_artifacts"] = json!(artifacts);
                     }
-                    memory_write(
-                        c,
-                        s(&t, "project"),
-                        &format!("{}: решения", s(&t, "title")),
-                        &text,
-                        "decision",
-                        Some(run),
-                        Some(Path::new(file)),
-                    )?;
+                    decisions = Some((text, Path::new(file)));
                 }
             }
             if r["status"] == "launch_failed"
@@ -1113,6 +1029,15 @@ fn worker(c: &Context, name: &str, a: &Value) -> Result<Value> {
             confirm_worker_start(&mut r);
             r["result_revision"] = json!(r["result_revision"].as_u64().unwrap_or(0) + 1);
             review::validate_artifacts(c, &r)?;
+            let mut entry = json!({"project":t["project"],"run":run,"kind":"work",
+                "title":format!("{}: выполненная работа", s(&t,"title")),
+                "origin":"finish","submission":r["result_revision"]});
+            memory::write(c, entry.clone(), &report, Some(&result_file))?;
+            if let Some((text, file)) = decisions {
+                entry["kind"] = json!("decision");
+                entry["title"] = json!(format!("{}: решения", s(&t, "title")));
+                memory::write(c, entry, &text, Some(file))?;
+            }
             c.update(&mut r, &mut t)?;
             let mut agent_review = Value::Null;
             if t["agent_review_policy"] == "auto" {
@@ -1196,27 +1121,6 @@ pub fn notification(c: &Context, title: &str, body: &str, r: Option<&Value>) -> 
     }
     c.save(&c.path("notifications", &key("notice-"))?, &n)?;
     Ok(n)
-}
-pub fn memory_write(
-    c: &Context,
-    project: &str,
-    title: &str,
-    content: &str,
-    kind: &str,
-    run: Option<&str>,
-    source: Option<&Path>,
-) -> Result<String> {
-    let id = key("mem-");
-    let dir = c.root.join("memory").join(store::ident(project)?);
-    let file = dir.join(format!("{id}.md"));
-    let content = if let Some(source) = source {
-        relocate(content, source, &file)?
-    } else {
-        content.into()
-    };
-    store::atomic(&file, format!("# {title}\n\n{content}\n").as_bytes())?;
-    c.save(&dir.join(format!("{id}.json")),&json!({"id":id,"project":project,"title":title,"kind":kind,"run":run,"created_at":now(),"file":file.strip_prefix(&c.root)?}))?;
-    Ok(file.to_string_lossy().into())
 }
 pub(crate) fn has_uri_scheme(path: &str) -> bool {
     // A colon denotes a URI scheme only after an initial ASCII scheme name.

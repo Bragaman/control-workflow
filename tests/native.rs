@@ -539,11 +539,13 @@ fn read_outputs_keep_nonfinite_unknown_fields() {
     let temp = tempfile::tempdir().unwrap();
     let c = context(temp.path());
     let memory = c.root.join("memory/demo/mem-demo.json");
-    store::atomic(&memory, br#"{"id":"mem-demo","project":"demo","title":"Note","file":"memory/demo/mem-demo.md","future":NaN}"#).unwrap();
+    store::atomic(&memory, br#"{"id":"mem-demo","project":"demo","title":"Note","kind":"work","origin":"finish","run":"one","file":"memory/demo/mem-demo.md","future":NaN}"#).unwrap();
     std::fs::write(memory.with_extension("md"), "body").unwrap();
     for parameters in [
         json!({"project":"demo"}),
         json!({"project":"demo","limit":10}),
+        json!({"project":"demo","limit":10,"all_versions":true}),
+        json!({"project":"demo","limit":10,"submissions":"one"}),
     ] {
         let parameters = args::defaults("memory-list", parameters).unwrap();
         let value = control_workflow::core::execute(&c, "memory-list", &parameters).unwrap();

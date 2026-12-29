@@ -612,6 +612,169 @@ with socket.socket(socket.AF_UNIX) as service:
         self.assertEqual(client.call('memory-add', {'project': 'demo', 'title': 'Native', 'text': 'Straße'})[1], False)
         self.assertEqual(client.call('memory-list', {'project': 'demo', 'query': 'STRASSE', 'limit': 10})[0]['total'], 1)
 
+    def memory_fixture(self, key, title, *, project='demo', kind='decision', text='', run=None, **extra):
+        folder = self.state / 'memory' / project
+        folder.mkdir(parents=True, exist_ok=True)
+        body = folder / (key + '.md')
+        body.write_text(text)
+        row = dict(id=key, project=project, title=title, file=str(body.relative_to(self.state)),
+                   created_at=extra.pop('created_at', '2026-01-10T09:00:00+00:00'), kind=kind, run=run, **extra)
+        body.with_suffix('.json').write_text(json.dumps(row))
+        return row
+
+    def test_memory_changes_and_scope_via_cli_and_mcp(self):
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        old = self.memory_fixture('mem-a', 'Порядок управляющего')
+        self.memory_fixture('mem-b', 'Упоминание', text='mem-a')
+        self.memory_fixture('mem-other', 'Чужое', project='other')
+        self.memory_fixture('mem-global', 'Общее', project='shared')
+        self.memory_fixture('mem-work', 'Отчёт', kind='work')
+        def snapshot():
+            return {p: p.read_bytes() for p in (self.state / 'memory').glob('*/*')}
+        original = snapshot()
+        self.assertEqual(self.cli('memory-list', '--project', 'demo', '--query', 'управляющего'), [old])
+        add = dict(project='demo', title='Установка', text='Сверять версию', change='Проверять отдельно')
+        for bad in [dict(clarifies='mem-a'), dict(clarifies='mem-a', scope=' '),
+                    dict(replaces='mem-a', clarifies='mem-b', scope='x'), dict(replaces='mem-a', change=''),
+                    dict(replaces='mem-other'), dict(replaces='mem-global'), dict(replaces='mem-work'),
+                    dict(replaces='mem-a', project='shared'), dict(replaces='mem-a', kind='work'),
+                    dict(replaces='mem-missing'), dict(replaces='../other/mem-other'), dict(scope='x')]:
+            self.assertTrue(client.call('memory-add', {**add, **bad})[1], bad)
+        self.assertEqual(snapshot(), original)
+        result, failed = client.call('memory-add', dict(add, clarifies='mem-a', scope='Выпуск'))
+        self.assertFalse(failed, result)
+        first = Path(result['file']).stem
+        second = self.cli('memory-add', '--project', 'demo', '--kind', 'decision', '--title', 'Факты',
+                          '--text', 'Смотреть процесс', '--replaces', first, '--change', 'Сверить процесс')
+        page = self.cli('memory-list', '--project', 'demo', '--query', 'управляющего', '--limit', '1')
+        self.assertEqual(page['total'], 1)
+        row = page['items'][0]
+        self.assertEqual(row['id'], old['id'])
+        self.assertNotIn('relation_issues', row)
+        self.assertEqual([u['id'] for u in row['updates']], [first, Path(second['file']).stem])
+        self.assertEqual(row['updates'][0]['relation'], dict(type='clarifies', target='mem-a',
+                                                             scope='Выпуск', change=add['change']))
+        self.assertEqual(row['updates'][1]['relation']['type'], 'replaces')
+        for update in row['updates']:
+            self.assertTrue(update['created_at'] and (self.state / update['file']).is_file())
+        args = dict(project='demo', query='mem-a', limit=1)
+        self.assertEqual(client.call('memory-list', args), (dict(page, total=2, next_offset=1), False))
+        self.assertEqual(client.call('memory-list', dict(args, all_versions=True))[0]['items'][0]['id'], 'mem-b')
+        self.cli('memory-add', '--project', 'demo', '--title', 'Иное', '--text', 'Вариант',
+                 '--replaces', 'mem-a', '--change', 'Другой выбор')
+        conflict = client.call('memory-list', args)[0]['items'][0]
+        self.assertEqual(conflict['relation_issues'], ['conflict'])
+        self.assertEqual(len(conflict['updates']), 3)
+        self.assertTrue(original.items() <= snapshot().items())
+
+    def test_memory_cycles_conflicts_and_project_boundaries(self):
+        def link(target, scope='a'):
+            return dict(type='clarifies', target=target, scope=scope, change='new')
+        self.memory_fixture('a', 'one', relation=link('b'))
+        self.memory_fixture('b', 'two', relation=link('a'))
+        self.memory_fixture('x', 'local')
+        self.memory_fixture('y', 'global', project='shared', relation=link('x'))
+        self.memory_fixture('z', 'private', project='other', relation=link('x'))
+        self.memory_fixture('p', 'first', relation=link('x'))
+        self.memory_fixture('q', 'second', relation=link('x', 'b'))
+        args = ['memory-list', '--project', 'demo']
+        rows = {r['id']: r for r in self.cli(*args)}
+        self.assertEqual(rows['a']['relation_issues'], ['cycle'])
+        self.assertEqual([v['id'] for v in rows['a']['updates']], ['b'])
+        self.assertEqual(rows['y']['relation_issues'], ['missing_target'])
+        self.assertEqual(self.cli('memory-list', '--project', 'shared'), [rows['y']])
+        self.assertNotIn('z', rows)
+        self.assertNotIn('relation_issues', rows['x'])
+        self.assertEqual([v['id'] for v in rows['x']['updates']], ['p', 'q'])
+        self.memory_fixture('r', 'third', relation=link('x', ' A '))
+        self.assertEqual(self.cli(*args, '--query', 'first')[0]['relation_issues'], ['conflict'])
+
+    def test_memory_versions_before_pagination(self):
+        title = 'Календарь: выполненная работа'
+        def work(key, run='one', **extra):
+            return self.memory_fixture(key, title, kind='work', run=run, **extra)
+        work('a', text='уникальная деталь')
+        work('b')
+        work('c', 'two', origin='finish', submission=2)
+        work('d', 'two', origin='finish', submission=1)
+        work('e', project='shared')
+        work('f', None)
+        self.memory_fixture('g', 'Заметка', kind='work', run='one')
+        self.memory_fixture('h', 'Знание', kind='knowledge', run='one')
+        self.memory_fixture('i', 'Решение', run='one')
+        args = ['memory-list', '--project', 'demo']
+        raw = self.cli(*args)
+        self.assertEqual([m['id'] for m in raw], list('eabcdfghi'))
+        self.assertEqual(self.cli(*args, '--all-versions', '--limit', '3')['total'], 9)
+        pages = [self.cli(*args, '--limit', '3', '--offset', str(offset)) for offset in (0, 3, 6, 9)]
+        self.assertEqual([p['total'] for p in pages], [7]*4)
+        self.assertEqual([p['next_offset'] for p in pages], [3, 6, None, None])
+        rows = [r for p in pages for r in p['items']]
+        self.assertEqual([r['id'] for r in rows], list('ihgfecb'))
+        self.assertEqual([r.get('version_count') for r in rows], [None]*4 + [1, 2, 2])
+        result = self.cli(*args, '--query', 'деталь', '--limit', '1')
+        self.assertEqual(result['total'], 1)
+        group = result['items'][0]
+        self.assertEqual(group['id'], 'b')
+        self.assertEqual(group['matched_versions'][0]['id'], 'a')
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        history, failed = client.call('memory-list', group['history'])
+        self.assertFalse(failed, history)
+        self.assertEqual([r['id'] for r in history], ['b', 'a'])
+        second = self.cli(*args, '--submissions', 'two', '--limit', '1')
+        self.assertEqual(second['items'][0]['id'], 'c')
+        self.assertEqual(second['next_offset'], 1)
+        self.assertEqual(self.cli(*args), raw)
+
+    def test_memory_mixed_history_and_exact_hit_on_old_submission(self):
+        title = 'Поиск: выполненная работа'
+        def work(key, minute, **extra):
+            self.memory_fixture(key, title, kind='work', run='one',
+                                created_at=f'2026-01-10T09:{minute:02}:00+00:00', **extra)
+        work('mem-a', 1, origin='finish', submission=1)
+        work('mem-b', 2, text='second')
+        args = ['memory-list', '--project', 'demo']
+        def history():
+            return [r['id'] for r in self.cli(*args, '--submissions', 'one')]
+        self.assertEqual(history(), ['mem-b', 'mem-a'])
+        latest = self.cli(*args, '--query', 'second', '--limit', '1')['items'][0]
+        self.assertEqual(latest['id'], 'mem-b')
+        self.assertNotIn('matched_versions', latest)
+        work('mem-c', 3, origin='finish', submission=3, text='mem-a')
+        self.assertEqual(history(), ['mem-c', 'mem-b', 'mem-a'])
+        self.memory_fixture('mem-z', 'Упоминание', text='mem-a', created_at='2026-01-10T09:03:00+00:00')
+        search = [*args, '--query', 'mem-a', '--limit', '1']
+        page = self.cli(*search)
+        self.assertEqual((page['total'], page['next_offset']), (2, 1))
+        self.assertEqual(page['items'][0]['id'], 'mem-c')
+        self.assertEqual(page['items'][0]['matched_versions'][0]['id'], 'mem-a')
+        self.assertEqual(self.cli(*search, '--offset', '1')['items'][0]['id'], 'mem-z')
+        work('mem-d', 3)
+        self.assertEqual(history(), ['mem-d', 'mem-c', 'mem-b', 'mem-a'])
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        again, failed = client.call('memory-list', dict(project='demo', query='mem-a', limit=1))
+        self.assertFalse(failed, again)
+        self.assertEqual(again['items'][0]['id'], 'mem-d')
+        self.assertIn('mem-a', [v['id'] for v in again['items'][0]['matched_versions']])
+
+    def test_memory_finish_and_manual_work_with_same_title(self):
+        run = self.run_ready('--agent-review-policy', 'manual')['id']
+        title = 'Interop: выполненная работа'
+        self.cli('memory-add', '--project', 'demo', '--run', run, '--kind', 'work',
+                 '--title', title, '--text', 'Самостоятельный отчёт')
+        report = self.root / 'report.md'
+        report.write_text('## Состояние результата\n\nПроверено')
+        self.cli('finish', '--run', run, '--report', str(report))
+        rows = self.cli('memory-list', '--project', 'demo', '--limit', '10')['items']
+        self.assertEqual(len(rows), 2)
+        by_origin = {r['origin']: r for r in rows}
+        self.assertNotIn('version_count', by_origin['memory-add'])
+        self.assertEqual(by_origin['finish']['submission'], 1)
+        self.assertEqual(by_origin['finish']['version_count'], 1)
+
     def test_mutable_review_request_matches_cli_and_warm_mcp(self):
         run = self.run_ready('--agent-review-policy', 'manual')
         report = self.root / 'report.md'; report.write_text('## Состояние результата\n\nSaved result')

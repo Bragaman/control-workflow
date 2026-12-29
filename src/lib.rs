@@ -10,6 +10,7 @@ pub mod git;
 pub mod hc;
 pub mod lifecycle;
 pub mod mcp;
+mod memory;
 pub mod policy;
 pub mod review;
 pub mod run_temp;

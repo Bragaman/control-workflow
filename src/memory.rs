@@ -1,0 +1,348 @@
+//! Append-only memory. Links and submission groups are resolved at read time.
+use crate::{
+    args::{s, subset},
+    casefold::fold,
+    config::Context,
+    core::relocate,
+    store,
+};
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    path::Path,
+};
+
+fn fact(m: &Value) -> bool {
+    matches!(s(m, "kind"), "decision" | "knowledge")
+}
+
+pub fn add(c: &Context, a: &Value) -> Result<Value> {
+    let project = s(a, "project");
+    if project != "shared" {
+        c.read(&c.path("projects", project)?)?;
+    }
+    if let Some(run) = a["run"].as_str() {
+        let r = c.read(&c.run_file(run)?)?;
+        c.current(&c.task(s(&r, "task"))?, run)?;
+        ensure!(
+            project == "shared" || r["project"] == project,
+            "Проект не совпадает с запуском"
+        );
+    }
+    let mut entry = subset(a, &["project", "title", "kind", "run"]);
+    if a["kind"] == "work" {
+        entry["origin"] = json!("memory-add");
+    }
+    if a["replaces"].is_string() || a["clarifies"].is_string() {
+        let partial = a["clarifies"].is_string();
+        ensure!(
+            fact(a) && partial != a["replaces"].is_string(),
+            "Укажите одну связь для decision или knowledge"
+        );
+        ensure!(!s(a, "change").trim().is_empty(), "Укажите --change");
+        ensure!(
+            if partial {
+                !s(a, "scope").trim().is_empty()
+            } else {
+                a["scope"].is_null()
+            },
+            "--scope требуется только для --clarifies"
+        );
+        let kind = if partial { "clarifies" } else { "replaces" };
+        let target = store::ident(s(a, kind))?;
+        let path = c
+            .root
+            .join("memory")
+            .join(project)
+            .join(format!("{target}.json"));
+        ensure!(path.is_file(), "Нет записи {target} в проекте {project}");
+        let previous = c.read(&path)?;
+        ensure!(
+            previous["project"] == project && previous["id"] == target && fact(&previous),
+            "Цель должна быть decision или knowledge того же проекта"
+        );
+        entry["relation"] =
+            json!({"type":kind,"target":target,"change":a["change"],"scope":a["scope"]});
+    } else {
+        ensure!(
+            a["change"].is_null() && a["scope"].is_null(),
+            "Нужна связь --replaces или --clarifies"
+        );
+    }
+    let source = a["file"].as_str().map(Path::new);
+    let content = match source {
+        Some(file) => fs::read_to_string(file)?,
+        None => s(a, "text").into(),
+    };
+    let file = write(c, entry, &content, source)?;
+    Ok(json!({"file":file}))
+}
+
+pub fn write(
+    c: &Context,
+    mut entry: Value,
+    content: &str,
+    source: Option<&Path>,
+) -> Result<String> {
+    let id = store::key("mem-");
+    let dir = c
+        .root
+        .join("memory")
+        .join(store::ident(s(&entry, "project"))?);
+    let file = dir.join(format!("{id}.md"));
+    let content = if let Some(source) = source {
+        relocate(content, source, &file)?
+    } else {
+        content.into()
+    };
+    let title = s(&entry, "title");
+    store::atomic(&file, format!("# {title}\n\n{content}\n").as_bytes())?;
+    entry["id"] = json!(id);
+    entry["created_at"] = json!(store::now());
+    entry["file"] = json!(file.strip_prefix(&c.root)?);
+    c.save(&dir.join(format!("{id}.json")), &entry)?;
+    Ok(file.to_string_lossy().into())
+}
+
+type Key<'a> = (&'a str, &'a str);
+
+fn key(m: &Value) -> Key<'_> {
+    (s(m, "project"), s(m, "id"))
+}
+
+#[derive(Default)]
+struct Links<'a> {
+    facts: HashMap<Key<'a>, &'a Value>,
+    children: HashMap<Key<'a>, Vec<&'a Value>>,
+}
+
+impl<'a> Links<'a> {
+    fn new(rows: &'a [Value]) -> Self {
+        let mut links = Self::default();
+        for m in rows.iter().filter(|m| fact(m)) {
+            links.facts.insert(key(m), m);
+            if let Some(target) = m["relation"]["target"].as_str() {
+                links
+                    .children
+                    .entry((s(m, "project"), target))
+                    .or_default()
+                    .push(m);
+            }
+        }
+        links
+    }
+
+    fn conflict(&self, parent: Key) -> bool {
+        let Some(children) = self.children.get(&parent) else {
+            return false;
+        };
+        let mut scopes = HashSet::new();
+        children.len() > 1
+            && children.iter().any(|child| {
+                let relation = &child["relation"];
+                relation["type"] == "replaces" || !scopes.insert(fold(s(relation, "scope").trim()))
+            })
+    }
+
+    fn describe(&self, m: &Value) -> Value {
+        let mut row = m.clone();
+        if !fact(m) {
+            return row;
+        }
+        let mut issues = Vec::new();
+        // Follow parents too: a search can start in a broken or disputed branch.
+        let mut seen = HashSet::new();
+        let mut node = m;
+        while let Some(id) = node["relation"]["target"].as_str() {
+            if !seen.insert(key(node)) {
+                issues.push("cycle");
+                break;
+            }
+            let parent = (s(node, "project"), id);
+            let Some(previous) = self.facts.get(&parent) else {
+                issues.push("missing_target");
+                break;
+            };
+            if self.conflict(parent) {
+                issues.push("conflict");
+            }
+            node = previous;
+        }
+        // A flat list retains every branch without recursive expansion.
+        let mut pending = vec![m];
+        let mut updates = Vec::new();
+        seen.clear();
+        while let Some(current) = pending.pop() {
+            if !seen.insert(key(current)) {
+                continue;
+            }
+            if self.conflict(key(current)) {
+                issues.push("conflict");
+            }
+            if key(current) != key(m) {
+                updates.push(subset(
+                    current,
+                    &[
+                        "id",
+                        "project",
+                        "kind",
+                        "title",
+                        "file",
+                        "created_at",
+                        "relation",
+                    ],
+                ));
+            }
+            if let Some(children) = self.children.get(&key(current)) {
+                pending.extend(children.iter().rev());
+            }
+        }
+        if !updates.is_empty() {
+            row["updates"] = Value::Array(updates);
+        }
+        if !issues.is_empty() {
+            issues.sort_unstable();
+            issues.dedup();
+            row["relation_issues"] = json!(issues);
+        }
+        row
+    }
+}
+
+fn submission(m: &Value) -> bool {
+    m["kind"] == "work"
+        && !s(m, "run").is_empty()
+        && (m["origin"] == "finish"
+            || (m.get("origin").is_none() && s(m, "title").ends_with(": выполненная работа")))
+}
+
+fn order_versions(versions: &mut [&Value]) {
+    // Older writers can submit again after an upgrade. Keep their chronological
+    // positions and order the numbered slots by revision even after a clock skew.
+    versions.sort_by_key(|m| std::cmp::Reverse(date(m)));
+    let mut numbered: Vec<_> = versions
+        .iter()
+        .copied()
+        .filter(|m| m["submission"].is_u64())
+        .collect();
+    numbered.sort_by_key(|m| std::cmp::Reverse(m["submission"].as_u64()));
+    for (slot, entry) in versions
+        .iter_mut()
+        .filter(|m| m["submission"].is_u64())
+        .zip(numbered)
+    {
+        *slot = entry;
+    }
+}
+
+fn date(m: &Value) -> Key<'_> {
+    (s(m, "created_at"), s(m, "id"))
+}
+
+pub fn list(c: &Context, a: &Value) -> Result<Value> {
+    let project = store::ident(s(a, "project"))?;
+    let query = fold(s(a, "query"));
+    let history = a["submissions"].as_str().map(store::ident).transpose()?;
+    let raw = a["all_versions"] == true || history.is_some();
+    let limit = a["limit"].as_u64();
+    let mut rows = vec![];
+    let shared = project != "shared" && history.is_none();
+    for p in shared.then_some("shared").into_iter().chain([project]) {
+        for path in store::json_files(&c.root.join("memory").join(p))? {
+            let m = c.read(&path)?;
+            ensure!(m["project"] == p, "Проект не совпадает с каталогом памяти");
+            rows.push(m);
+        }
+    }
+    let links = Links::new(&rows);
+    let mut matches = Vec::new();
+    let mut groups: HashMap<Key, Vec<&Value>> = HashMap::new();
+    let mut hits = HashSet::new();
+    let mut exact_in_history = HashSet::new();
+    for m in &rows {
+        if history.is_some_and(|run| m["run"] != run || !submission(m)) {
+            continue;
+        }
+        let found = query.is_empty()
+            || (!raw && s(m, "id") == query)
+            || fold(&format!(
+                "{} {}",
+                s(m, "title"),
+                fs::read_to_string(c.root.join(s(m, "file")))?
+            ))
+            .contains(&query);
+        if found {
+            hits.insert(key(m));
+        }
+        if !raw && limit.is_some() && submission(m) {
+            groups
+                .entry((s(m, "project"), s(m, "run")))
+                .or_default()
+                .push(m);
+        } else if found || history.is_some() {
+            matches.push(m);
+        }
+    }
+    if history.is_some() {
+        order_versions(&mut matches);
+        matches.retain(|m| hits.contains(&key(m)));
+    }
+    let Some(limit) = limit else {
+        return Ok(Value::Array(
+            matches
+                .into_iter()
+                .map(|m| if raw { m.clone() } else { links.describe(m) })
+                .collect(),
+        ));
+    };
+    for versions in groups.values_mut() {
+        if versions.iter().any(|m| hits.contains(&key(m))) {
+            order_versions(versions);
+            if versions.iter().skip(1).any(|v| s(v, "id") == query) {
+                exact_in_history.insert(key(versions[0]));
+            }
+            matches.push(versions[0]);
+        }
+    }
+    if history.is_none() {
+        matches.sort_by_key(|m| {
+            std::cmp::Reverse((
+                !raw && (s(m, "id") == query || exact_in_history.contains(&key(m))),
+                date(m),
+                m["project"] == "shared",
+            ))
+        });
+    }
+    let offset = a["offset"].as_u64().unwrap_or(0);
+    let total = matches.len() as u64;
+    let mut items = vec![];
+    for m in matches
+        .into_iter()
+        .skip(offset as usize)
+        .take(limit as usize)
+    {
+        let mut row = if raw { m.clone() } else { links.describe(m) };
+        if !raw && submission(m) {
+            let versions = &groups[&(s(m, "project"), s(m, "run"))];
+            row["version_count"] = json!(versions.len());
+            row["history"] = json!({"project":m["project"],"submissions":m["run"]});
+            if !hits.contains(&key(m)) || exact_in_history.contains(&key(m)) {
+                row["matched_versions"] = Value::Array(
+                    versions
+                        .iter()
+                        .filter(|v| key(v) != key(m) && hits.contains(&key(v)))
+                        .map(|v| subset(v, &["id", "file", "created_at", "submission"]))
+                        .collect(),
+                );
+            }
+        }
+        items.push(row);
+    }
+    let next = offset.saturating_add(limit);
+    let mut result = json!({"total":total,"next_offset":(next < total).then_some(next)});
+    // Preserve unknown fields containing Python non-finite numbers.
+    result["items"] = Value::Array(items);
+    Ok(result)
+}
