@@ -5,7 +5,22 @@ description: Найти или сохранить решения, знания �
 
 Если контракт экземпляра ещё не прочитан, читай
 [control-entry.md](../../docs/control-entry.md).
-Ищи выборочно: `memory-list --project ID --query 'тема' --limit 10`; команда включает shared.
+Для подбора до трёх решений и знаний проекта и shared задай тему или ID.
+
+```sh
+memory-list --project demo --query 'Статус поставки' --select
+```
+
+В MCP передай `{"project":"demo","query":"Статус поставки","select":true}` в memory-list.
+Сверь project, created_at и file. При update_count открой полную цепочку по ID
+без --select. При has_replacement проверь замену, при relation_issues разбери
+расхождения до применения. Пустой items означает, что решений и знаний по
+такой строке не найдено. Попробуй более короткую фразу.
+
+Для всех совпадений, включая отчёты, убери --select или передай поля full
+в memory-list через MCP. Для чтения по страницам используй
+`memory-list --project ID --query 'тема' --limit 10`.
+
 Сохраняй решения, проверенные знания и отчёты через
 `memory-add --project ID --kind knowledge --title '...' --file /path/artifact.md`;
 для решений используй `--kind decision`, для отчётов — `--kind work`.

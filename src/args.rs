@@ -156,6 +156,13 @@ pub fn validate(name: &str, a: &Value) -> Result<()> {
         );
     }
     if name == "memory-list" {
+        if a["select"] == true {
+            ensure!(!s(a, "query").trim().is_empty(), "--select требует --query");
+            ensure!(
+                a["limit"].is_null() && a["submissions"].is_null() && a["all_versions"] != true,
+                "--select несовместим с --limit, --submissions и --all-versions"
+            );
+        }
         if let Some(n) = a["limit"].as_i64() {
             ensure!(n > 0, "limit должен быть положительным");
         }

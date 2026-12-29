@@ -1949,9 +1949,22 @@
         "boolean": true,
         "integer": false,
         "help": "Прежняя выдача без группировки и связанных записей"
+      },
+      {
+        "name": "select",
+        "flags": [
+          "--select"
+        ],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false,
+        "help": "До трёх решений и знаний с учётом обновлений. Требуется --query"
       }
     ],
-    "about": "Поиск по тексту или ID с изменениями. С limit сдачи сгруппированы, all_versions возвращает исходные строки."
+    "about": "Поиск по тексту или ID с изменениями. С limit сдачи сгруппированы, all_versions возвращает исходные строки. select с непустым query подбирает до трёх решений и знаний без limit, offset, submissions и all_versions."
   },
   {
     "name": "notifications",

@@ -690,6 +690,113 @@ with socket.socket(socket.AF_UNIX) as service:
         self.memory_fixture('r', 'third', relation=link('x', ' A '))
         self.assertEqual(self.cli(*args, '--query', 'first')[0]['relation_issues'], ['conflict'])
 
+    def test_memory_selection_ranking_and_full_results(self):
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        self.memory_fixture('a', 'Поиск', kind='knowledge')
+        self.memory_fixture('b', 'Поиск записи', project='shared')
+        for key in ('c', 'd'):
+            self.memory_fixture(key, 'Заметка', text='Поиск')
+        for key, run in [('e', 'one'), ('f', 'one'), ('g', 'two'), ('h', 'two')]:
+            self.memory_fixture(key, 'Поиск: выполненная работа', kind='work', run=run)
+        self.memory_fixture('z', 'Поиск', project='other')
+        params = dict(project='demo', query='ПОИСК')
+        args = ['memory-list', '--project', 'demo', '--query', 'ПОИСК']
+        page = self.cli(*args, '--select')
+        self.assertEqual(client.call('memory-list', dict(params, select=True)), (page, False))
+        self.assertEqual(page['full'], params)
+        self.assertEqual(page['matched'], 4)
+        self.assertEqual([r['id'] for r in page['items']], ['a', 'b', 'd'])
+        self.assertEqual(page['items'][1]['project'], 'shared')
+        self.assertTrue(all(r['created_at'] and (self.state / r['file']).is_file() for r in page['items']))
+        full = self.cli(*args)
+        self.assertEqual(len(full), 8)
+        self.assertEqual(client.call('memory-list', page['full']), (full, False))
+        self.assertEqual(self.cli('memory-list', '--project', 'demo', '--select', '--query', 'отчёт')['items'], [])
+        empty = subprocess.run(self.argv('memory-list', '--project', 'demo', '--select'),
+                               capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(empty.returncode, 0)
+        self.assertIn('--query', empty.stdout + empty.stderr)
+        for bad in [dict(query=None), dict(query='  '), dict(all_versions=True), dict(limit=5),
+                    dict(submissions='run-1'), dict(offset=1)]:
+            self.assertTrue(client.call('memory-list', dict(params, select=True, **bad))[1], bad)
+
+    def test_memory_selection_links_share_budget_and_scope(self):
+        def link(target, scope=None):
+            return dict(type='clarifies' if scope else 'replaces', target=target, scope=scope, change='new')
+        self.memory_fixture('a', 'Правило')
+        self.memory_fixture('b', 'Выпуск', relation=link('a', 'Стенд'))
+        self.memory_fixture('c', 'Новый выпуск', relation=link('b'))
+        self.memory_fixture('d', 'Иное', relation=link('a', 'СТЕНД'))
+        self.memory_fixture('e', 'См. a', kind='knowledge')
+        self.memory_fixture('a', 'Чужое', project='other')
+        self.memory_fixture('f', 'Чужая ссылка', project='other', relation=link('a'))
+        self.memory_fixture('g', 'Общее', project='shared', relation=link('a'))
+        def pick(query, project='demo'):
+            return self.cli('memory-list', '--project', project, '--query', query, '--select')['items']
+        rows = pick('a')
+        self.assertEqual([r['id'] for r in rows], ['a', 'b', 'c'])
+        self.assertEqual(rows[0]['update_count'], 3)
+        self.assertTrue(rows[1]['has_replacement'])
+        self.assertTrue(all(r['relation_issues'] == ['conflict'] and 'updates' not in r for r in rows))
+        self.assertEqual(rows[1]['relation'], link('a', 'Стенд'))
+        self.assertEqual(pick('Правило'), rows)
+        self.assertEqual(len(self.cli('memory-list', '--project', 'demo', '--query', 'Правило')[0]['updates']), 3)
+        self.assertEqual(pick('Правило', 'shared'), [])
+        self.assertEqual(pick('Чуж'), [])
+        shared, = pick('Общее')
+        self.assertEqual(shared['relation_issues'], ['missing_target'])
+        self.assertNotIn('target', shared['relation'])
+        self.memory_fixture('a', 'Общее правило', project='shared')
+        self.assertEqual([(r['project'], r['id']) for r in pick('a')], [('demo', 'a'), ('shared', 'a'), ('demo', 'b')])
+        self.assertEqual([r['id'] for r in pick('a', 'shared')], ['a', 'g'])
+        self.memory_fixture('x', 'Цикл', relation=link('y'))
+        self.memory_fixture('y', 'Возврат', relation=link('x'))
+        self.assertEqual([r['relation_issues'] for r in pick('Цикл')], [['cycle'], ['cycle']])
+
+    def test_memory_selection_rejects_foreign_paths(self):
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        other = self.memory_fixture('z', 'Чужое', project='other')
+        local = self.memory_fixture('a', 'Правило')
+        body = self.state / local['file']
+        meta = body.with_suffix('.json')
+        params = dict(project='demo', query='Правило', select=True)
+        meta.write_text(json.dumps(dict(local, file=other['file'])))
+        self.assertTrue(client.call('memory-list', params)[1])
+        meta.write_text(json.dumps(local))
+        body.unlink()
+        body.symlink_to(self.state / other['file'])
+        self.assertTrue(client.call('memory-list', params)[1])
+        body.unlink()
+        body.write_text('Правило')
+        self.assertEqual(client.call('memory-list', params)[0]['items'][0]['file'], local['file'])
+
+    def test_memory_selection_rejects_malformed_metadata(self):
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        foreign = self.memory_fixture('xx', 'Чужое', project='other')
+        self.memory_fixture('base', 'Источник')
+        link = dict(type='clarifies', target='base', change='new', scope='test')
+        local = self.memory_fixture('root', 'Правило', relation=link, text='root')
+        meta = (self.state / local['file']).with_suffix('.json')
+        params = dict(project='demo', query='root', select=True)
+        args = ['memory-list', '--project', 'demo', '--query', 'root']
+        bad = [dict(local, relation={**link, field: foreign}) for field in ('target', 'type', 'change', 'scope')]
+        bad.extend([dict(local, relation=[foreign]), dict(local, title=foreign), dict(local, created_at=foreign)])
+        for row in bad:
+            meta.write_text(json.dumps(row))
+            self.assertEqual(self.cli(*args, '--all-versions'), [row])
+            result = subprocess.run(self.argv(*args, '--select'), env=self.env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn(foreign['file'], result.stdout + result.stderr)
+            message, failed = client.call('memory-list', params)
+            self.assertTrue(failed, message)
+            self.assertNotIn(foreign['file'], str(message))
+        meta.write_text(json.dumps(dict(local, relation=dict(link, extra=foreign))))
+        self.assertEqual(self.cli(*args, '--select')['items'][0]['relation'], link)
+        self.assertEqual(client.call('memory-list', params)[0]['items'][0]['relation'], link)
+
     def test_memory_versions_before_pagination(self):
         title = 'Календарь: выполненная работа'
         def work(key, run='one', **extra):
