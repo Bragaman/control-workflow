@@ -108,6 +108,21 @@ pub fn write(
 
 type Key<'a> = (&'a str, &'a str);
 
+fn source(m: &Value) -> Value {
+    subset(
+        m,
+        &[
+            "id",
+            "project",
+            "kind",
+            "title",
+            "file",
+            "created_at",
+            "relation",
+        ],
+    )
+}
+
 fn key(m: &Value) -> Key<'_> {
     (s(m, "project"), s(m, "id"))
 }
@@ -146,11 +161,18 @@ impl<'a> Links<'a> {
             })
     }
 
-    fn describe(&self, m: &Value) -> Value {
+    fn describe(&self, m: &'a Value) -> Value {
         let mut row = m.clone();
-        if !fact(m) {
-            return row;
+        if fact(m) {
+            let updates = self.updates(m, &mut row);
+            if !updates.is_empty() {
+                row["updates"] = Value::Array(updates.into_iter().map(source).collect());
+            }
         }
+        row
+    }
+
+    fn updates(&self, m: &'a Value, row: &mut Value) -> Vec<&'a Value> {
         let mut issues = Vec::new();
         // Follow parents too: a search can start in a broken or disputed branch.
         let mut seen = HashSet::new();
@@ -182,32 +204,18 @@ impl<'a> Links<'a> {
                 issues.push("conflict");
             }
             if key(current) != key(m) {
-                updates.push(subset(
-                    current,
-                    &[
-                        "id",
-                        "project",
-                        "kind",
-                        "title",
-                        "file",
-                        "created_at",
-                        "relation",
-                    ],
-                ));
+                updates.push(current);
             }
             if let Some(children) = self.children.get(&key(current)) {
                 pending.extend(children.iter().rev());
             }
-        }
-        if !updates.is_empty() {
-            row["updates"] = Value::Array(updates);
         }
         if !issues.is_empty() {
             issues.sort_unstable();
             issues.dedup();
             row["relation_issues"] = json!(issues);
         }
-        row
+        updates
     }
 }
 
@@ -241,8 +249,82 @@ fn date(m: &Value) -> Key<'_> {
     (s(m, "created_at"), s(m, "id"))
 }
 
+fn validate_source(m: &Value) -> Result<()> {
+    ensure!(
+        m["title"].is_string() && m["created_at"].is_string(),
+        "Некорректные поля источника памяти"
+    );
+    let relation = &m["relation"];
+    if !relation.is_null() {
+        store::ident(s(relation, "target"))?;
+        ensure!(
+            relation["change"].is_string()
+                && match s(relation, "type") {
+                    "replaces" => relation["scope"].is_null(),
+                    "clarifies" => relation["scope"].is_string(),
+                    _ => false,
+                },
+            "Некорректная связь источника памяти"
+        );
+    }
+    Ok(())
+}
+
+fn select<'a>(rows: &'a [Value], mut matches: Vec<&'a Value>, query: &str, a: &Value) -> Value {
+    let links = Links::new(rows);
+    matches.sort_by_cached_key(|m| {
+        let title = fold(s(m, "title"));
+        std::cmp::Reverse((
+            s(m, "id") == query,
+            title == query,
+            title.contains(query),
+            date(m),
+            s(m, "project") == s(a, "project"),
+        ))
+    });
+    // An exact ID asks about that record, not incidental mentions of it.
+    if matches.first().is_some_and(|m| s(m, "id") == query) {
+        matches.retain(|m| s(m, "id") == query);
+    }
+    let matched = matches.len();
+    matches.truncate(3);
+    let mut items = vec![];
+    // Direct hits take precedence. Related sources share the same three slots.
+    while let Some(&m) = matches.get(items.len()) {
+        let mut row = source(m);
+        if let Some(target) = m["relation"]["target"].as_str() {
+            let mut relation = subset(&m["relation"], &["type", "scope", "change"]);
+            if links.facts.contains_key(&(s(m, "project"), target)) {
+                relation["target"] = json!(target);
+            }
+            row["relation"] = relation;
+        }
+        let updates = links.updates(m, &mut row);
+        if !updates.is_empty() {
+            row["update_count"] = json!(updates.len());
+            if updates
+                .iter()
+                .any(|u| u["relation"]["type"] == "replaces" && u["relation"]["target"] == m["id"])
+            {
+                row["has_replacement"] = json!(true);
+            }
+            for update in updates {
+                if matches.len() == 3 {
+                    break;
+                }
+                if !matches.iter().any(|other| key(other) == key(update)) {
+                    matches.push(update);
+                }
+            }
+        }
+        items.push(row);
+    }
+    json!({"items":items, "matched":matched, "full":subset(a, &["project", "query"])})
+}
+
 pub fn list(c: &Context, a: &Value) -> Result<Value> {
     let project = store::ident(s(a, "project"))?;
+    let selecting = a["select"] == true;
     let query = fold(s(a, "query"));
     let history = a["submissions"].as_str().map(store::ident).transpose()?;
     let raw = a["all_versions"] == true || history.is_some();
@@ -250,13 +332,37 @@ pub fn list(c: &Context, a: &Value) -> Result<Value> {
     let mut rows = vec![];
     let shared = project != "shared" && history.is_none();
     for p in shared.then_some("shared").into_iter().chain([project]) {
-        for path in store::json_files(&c.root.join("memory").join(p))? {
+        let dir = c.root.join("memory").join(p);
+        ensure!(
+            !selecting || !dir.is_symlink(),
+            "Ссылка вместо каталога памяти"
+        );
+        for path in store::json_files(&dir)? {
+            ensure!(
+                !selecting || !path.is_symlink(),
+                "Ссылка вместо записи памяти"
+            );
             let m = c.read(&path)?;
             ensure!(m["project"] == p, "Проект не совпадает с каталогом памяти");
+            if selecting {
+                if !fact(&m) {
+                    continue;
+                }
+                validate_source(&m)?;
+                let id = store::ident(s(&m, "id"))?;
+                let file = format!("memory/{p}/{id}.md");
+                let body = c.root.join(&file);
+                ensure!(
+                    path == dir.join(format!("{id}.json"))
+                        && m["file"] == file
+                        && !body.is_symlink()
+                        && body.is_file(),
+                    "Источник не соответствует записи памяти"
+                );
+            }
             rows.push(m);
         }
     }
-    let links = Links::new(&rows);
     let mut matches = Vec::new();
     let mut groups: HashMap<Key, Vec<&Value>> = HashMap::new();
     let mut hits = HashSet::new();
@@ -285,6 +391,10 @@ pub fn list(c: &Context, a: &Value) -> Result<Value> {
             matches.push(m);
         }
     }
+    if selecting {
+        return Ok(select(&rows, matches, &query, a));
+    }
+    let links = Links::new(&rows);
     if history.is_some() {
         order_versions(&mut matches);
         matches.retain(|m| hits.contains(&key(m)));
