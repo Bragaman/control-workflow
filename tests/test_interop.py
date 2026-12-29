@@ -762,12 +762,15 @@ with socket.socket(socket.AF_UNIX) as service:
         body = self.state / local['file']
         meta = body.with_suffix('.json')
         params = dict(project='demo', query='Правило', select=True)
+        retry = dict(project='demo', kind='decision', title='Правило', text='Новый текст')
         meta.write_text(json.dumps(dict(local, file=other['file'])))
         self.assertTrue(client.call('memory-list', params)[1])
+        self.assertTrue(client.call('memory-add', retry)[1])
         meta.write_text(json.dumps(local))
         body.unlink()
         body.symlink_to(self.state / other['file'])
         self.assertTrue(client.call('memory-list', params)[1])
+        self.assertTrue(client.call('memory-add', retry)[1])
         body.unlink()
         body.write_text('Правило')
         self.assertEqual(client.call('memory-list', params)[0]['items'][0]['file'], local['file'])
@@ -866,6 +869,86 @@ with socket.socket(socket.AF_UNIX) as service:
         self.assertFalse(failed, again)
         self.assertEqual(again['items'][0]['id'], 'mem-d')
         self.assertIn('mem-a', [v['id'] for v in again['items'][0]['matched_versions']])
+
+    def test_memory_retry_keeps_source_scope_and_project(self):
+        run = self.run_ready('--agent-review-policy', 'manual')['id']
+        client = Client(BINARY, self.args, self.env)
+        self.addCleanup(client.close)
+        def add(**args):
+            saved, failed = client.call('memory-add', dict(kind='knowledge', title='Экспорт', **args))
+            self.assertFalse(failed, saved)
+            return Path(saved['file'])
+        args = dict(project='demo', run=run)
+        source = self.root / 'fact.md'
+        text = 'Сборка 2. [Тест](proof.md)'
+        source.write_bytes((text + '\r\n').encode())
+        first = self.cli('memory-add', '--project', 'demo', '--run', run, '--kind', 'knowledge',
+                         '--title', 'Экспорт', '--file', str(source))
+        original = Path(first['file'])
+        snapshot = original.read_bytes()
+        source.write_text(text)
+        self.assertEqual(add(**args, file=str(source)), original)
+        self.assertEqual(original.read_bytes(), snapshot)
+        other = self.root / 'other/fact.md'
+        other.parent.mkdir()
+        other.write_text(text)
+        self.assertNotEqual(add(**args, file=str(other)), original)
+        self.assertNotEqual(add(project='shared', run=run, file=str(source)), original)
+        self.assertNotEqual(add(project='demo', file=str(source)), original)
+        clarification = dict(**args, text='Только x64, протокол 2', clarifies=original.stem, change='Только x64')
+        linux = add(**clarification, scope='Linux')
+        self.assertEqual(add(**clarification, scope='Linux'), linux)
+        self.assertNotEqual(add(**clarification, scope='BSD'), linux)
+        replacement = dict(**args, text='Сборка 3, протокол 3', replaces=linux.stem, change='Все архитектуры')
+        self.assertEqual(add(**replacement), add(**replacement))
+        row = self.cli('memory-list', '--project', 'demo', '--select', '--query', original.stem)['items'][0]
+        self.assertEqual(row['update_count'], 3)
+        self.assertNotIn('relation_issues', row)
+
+    def test_memory_broken_metadata_does_not_block_ordinary_finish(self):
+        run = self.run_ready('--agent-review-policy', 'manual')['id']
+        folder = self.state / 'memory/demo'
+        folder.mkdir(parents=True, exist_ok=True)
+        broken = {folder / 'bad-json.json': b'{"title":', folder / 'bad-utf8.json': b'{"title":"\xd0'}
+        for path, data in broken.items():
+            path.write_bytes(data)
+        report = self.root / 'report.md'
+        report.write_text('## Состояние результата\n\nПроверено')
+        submit = ['finish', '--run', run, '--report', str(report)]
+        self.cli(*submit, '--check-only')
+        self.assertEqual(set(folder.iterdir()), set(broken))
+        self.assertEqual(self.cli(*submit)['status'], 'review')
+        add = ['memory-add', '--project', 'demo', '--run', run, '--kind', 'knowledge',
+               '--title', 'Экспорт', '--text', 'Сборка 2, тест P2, только x64']
+        self.assertEqual(self.cli(*add), self.cli(*add))
+        self.assertEqual({p: p.read_bytes() for p in broken}, broken)
+        kinds = [json.loads(p.read_bytes())['kind'] for p in folder.glob('mem-*.json')]
+        self.assertCountEqual(kinds, ['work', 'knowledge'])
+
+    def test_memory_decision_retry_after_interrupted_finish(self):
+        run = self.run_ready('--agent-review-policy', 'manual')['id']
+        report = self.root / 'report.md'
+        report.write_text('## Состояние результата\n\nПроверено')
+        choice = self.root / 'choice.md'
+        choice.write_text('Выбран B, поскольку A теряет поля.')
+        submit = ['finish', '--run', run, '--report', str(report), '--decisions', str(choice)]
+        state = self.state / 'runs' / run / 'state.json'
+        task = self.state / 'tasks/one.json'
+        before = {p: p.read_bytes() for p in (state, task)}
+        self.cli(*submit, '--check-only')
+        self.assertEqual(self.cli('memory-list', '--project', 'demo'), [])
+        self.cli(*submit)
+        saved = self.cli('memory-list', '--project', 'demo')
+        self.assertEqual(len(saved), 2)
+        # Simulate interruption after memory writes, before run/task updates.
+        for path, data in before.items():
+            path.write_bytes(data)
+        self.cli(*submit)
+        add = ['memory-add', '--project', 'demo', '--run', run, '--kind', 'decision', '--title', 'Формат']
+        self.cli(*add, '--text', choice.read_text())
+        self.assertEqual(self.cli('memory-list', '--project', 'demo'), saved)
+        self.cli(*add, '--text', 'Выбран C по результатам нового теста.')
+        self.assertEqual(len(self.cli('memory-list', '--project', 'demo')), 3)
 
     def test_memory_finish_and_manual_work_with_same_title(self):
         run = self.run_ready('--agent-review-policy', 'manual')['id']

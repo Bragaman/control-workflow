@@ -46,6 +46,27 @@ class ReviewInputs(unittest.TestCase):
     def latest(self):
         return self.review_call('review-show', '--latest')['attempts'][-1]
 
+    def test_resubmission_reuses_linked_decision_but_reviews_each_submission(self):
+        self.begin()
+        choice = self.directory / 'choice.md'
+        choice.write_text('Для версии 2 выбран B, так как A теряет поля.')
+        add = ['memory-add', '--project', 'lab', '--kind', 'decision', '--title', 'Формат']
+        old = self.review_call(*add, '--text', 'Для версии 1 выбран A.')
+        saved = self.review_call(*add, '--file', str(choice), '--replaces', Path(old['file']).stem,
+                                 '--change', 'Сменить формат')
+        a = self.finish_review('--decisions', str(choice))
+        self.conclude(a, 'changes_requested', ['Указать версию в отчёте'])
+        self.review_call('review-feedback', '--id', a['id'])
+        self.review_call('review-feedback', '--id', a['id'], '--delivered')
+        self.report.write_text('## Состояние результата\n\nВерсия 2')
+        b = self.finish_review('--decisions', str(choice))
+        self.assertNotEqual(a['id'], b['id'])
+        rows = self.cli('memory-list', '--project', 'lab', '--limit', '10')['items']
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(next(r for r in rows if r['kind'] == 'work')['version_count'], 2)
+        prior = next(r for r in rows if r['id'] == Path(old['file']).stem)
+        self.assertEqual([u['id'] for u in prior['updates']], [Path(saved['file']).stem])
+
     def test_changes_compare_frozen_inputs_and_survive_missing_history(self):
         self.begin()
         folder = self.directory / 'checks'

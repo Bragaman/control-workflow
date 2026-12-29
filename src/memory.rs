@@ -11,11 +11,31 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn fact(m: &Value) -> bool {
     matches!(s(m, "kind"), "decision" | "knowledge")
+}
+
+fn project_dir(c: &Context, project: &str) -> Result<PathBuf> {
+    let dir = c.root.join("memory").join(store::ident(project)?);
+    ensure!(!dir.is_symlink(), "Ссылка вместо каталога памяти");
+    Ok(dir)
+}
+
+fn source_file(c: &Context, path: &Path, m: &Value) -> Result<PathBuf> {
+    let id = store::ident(s(m, "id"))?;
+    let file = format!("memory/{}/{id}.md", s(m, "project"));
+    let body = c.root.join(&file);
+    ensure!(
+        path == body.with_extension("json")
+            && m["file"] == file
+            && !body.is_symlink()
+            && body.is_file(),
+        "Источник не соответствует записи памяти"
+    );
+    Ok(body)
 }
 
 pub fn add(c: &Context, a: &Value) -> Result<Value> {
@@ -52,11 +72,8 @@ pub fn add(c: &Context, a: &Value) -> Result<Value> {
         );
         let kind = if partial { "clarifies" } else { "replaces" };
         let target = store::ident(s(a, kind))?;
-        let path = c
-            .root
-            .join("memory")
-            .join(project)
-            .join(format!("{target}.json"));
+        let path = project_dir(c, project)?.join(format!("{target}.json"));
+        ensure!(!path.is_symlink(), "Ссылка вместо записи памяти");
         ensure!(path.is_file(), "Нет записи {target} в проекте {project}");
         let previous = c.read(&path)?;
         ensure!(
@@ -87,16 +104,40 @@ pub fn write(
     source: Option<&Path>,
 ) -> Result<String> {
     let id = store::key("mem-");
-    let dir = c
-        .root
-        .join("memory")
-        .join(store::ident(s(&entry, "project"))?);
+    let dir = project_dir(c, s(&entry, "project"))?;
     let file = dir.join(format!("{id}.md"));
     let content = if let Some(source) = source {
         relocate(content, source, &file)?
     } else {
         content.into()
     };
+    // Both writers hold the state lock. Compare the relocated links, not
+    // the input paths, and leave the first source and its date untouched.
+    if fact(&entry) || entry["origin"] == "finish" {
+        for path in store::json_files(&dir)? {
+            // Unrelated broken records must not prevent ordinary submissions.
+            if !fs::symlink_metadata(&path)?.is_file() {
+                continue;
+            }
+            let old = match c.read(&path) {
+                Err(e) if e.is::<serde_json::Error>() || e.is::<std::str::Utf8Error>() => continue,
+                result => result?,
+            };
+            if !same_capture(&old, &entry) {
+                continue;
+            }
+            let body = source_file(c, &path, &old)?;
+            let saved = fs::read_to_string(&body)?;
+            let header = format!("# {}\n\n", s(&old, "title"));
+            if let Some(text) = saved
+                .strip_prefix(&header)
+                .and_then(|v| v.strip_suffix('\n'))
+                && text.lines().eq(content.lines())
+            {
+                return Ok(body.to_string_lossy().into());
+            }
+        }
+    }
     let title = s(&entry, "title");
     store::atomic(&file, format!("# {title}\n\n{content}\n").as_bytes())?;
     entry["id"] = json!(id);
@@ -104,6 +145,28 @@ pub fn write(
     entry["file"] = json!(file.strip_prefix(&c.root)?);
     c.save(&dir.join(format!("{id}.json")), &entry)?;
     Ok(file.to_string_lossy().into())
+}
+
+fn same_capture(old: &Value, entry: &Value) -> bool {
+    if old["project"] != entry["project"]
+        || old["run"] != entry["run"]
+        || old["kind"] != entry["kind"]
+    {
+        return false;
+    }
+    if entry["kind"] == "work" {
+        // A crash before the run update can replay the same revision.
+        return old["origin"] == "finish" && old["submission"] == entry["submission"];
+    }
+    // finish generates a title and cannot express a link. Never drop an
+    // explicit correction supplied later through memory-add.
+    if entry["kind"] == "decision"
+        && entry["relation"].is_null()
+        && (entry["origin"] == "finish" || old["origin"] == "finish")
+    {
+        return true;
+    }
+    old["title"] == entry["title"] && old["relation"] == entry["relation"]
 }
 
 type Key<'a> = (&'a str, &'a str);
@@ -349,16 +412,7 @@ pub fn list(c: &Context, a: &Value) -> Result<Value> {
                     continue;
                 }
                 validate_source(&m)?;
-                let id = store::ident(s(&m, "id"))?;
-                let file = format!("memory/{p}/{id}.md");
-                let body = c.root.join(&file);
-                ensure!(
-                    path == dir.join(format!("{id}.json"))
-                        && m["file"] == file
-                        && !body.is_symlink()
-                        && body.is_file(),
-                    "Источник не соответствует записи памяти"
-                );
+                source_file(c, &path, &m)?;
             }
             rows.push(m);
         }
