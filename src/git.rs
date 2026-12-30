@@ -729,12 +729,33 @@ fn remove_completed_worktrees(c: &Context, t: &mut Value, r: &mut Value) -> Resu
         r["git_completion"]["repositories"][i] = item;
         checkpoint(c, t, r)?;
     }
+    // An empty parent is optional housekeeping, never a reason to repeat Git.
+    let _ = remove_empty_task_dir(c, t, r);
     r["worktree_cleanup"]["status"] = json!("completed");
     r["worktree_cleanup"]
         .as_object_mut()
         .unwrap()
         .remove("error");
     checkpoint(c, t, r)
+}
+
+fn remove_empty_task_dir(c: &Context, t: &Value, r: &Value) -> Result<()> {
+    use std::{ffi::CString, os::fd::AsRawFd};
+
+    let task = store::ident(s(t, "id"))?;
+    // Match launch-time normalization, rejecting links even immediately before "..".
+    let root = crate::config::location_nofollow(c.worktrees_root())?;
+    let dir = root.join(task);
+    let items = r["git_completion"]["repositories"].as_array().unwrap();
+    if items.iter().any(|item| {
+        item["removed"] == true && Path::new(s(item, "path")).parent() == Some(dir.as_path())
+    }) {
+        // Pin the root. AT_REMOVEDIR neither follows a symlink nor removes contents.
+        let root = crate::run_temp::open_dir_nofollow(&root)?;
+        let name = CString::new(task)?;
+        unsafe { libc::unlinkat(root.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+    }
+    Ok(())
 }
 
 fn validate_secret_files(wt: &Path) -> Result<()> {

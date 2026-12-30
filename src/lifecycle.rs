@@ -1274,14 +1274,9 @@ fn launch_inner(c: &Context, id: &str) -> Result<Value> {
         .ok_or_else(|| anyhow!("Нет worktrees"))?
         .len();
     for (index, repo) in repos.iter().enumerate().skip(done) {
-        let wt = location(
-            c.machine["worktrees_root"]
-                .as_str()
-                .map(PathBuf::from)
-                .unwrap_or(c.root.join("worktrees")),
-        )?
-        .join(s(&t, "id"))
-        .join(format!("{index}-{id}"));
+        let wt = location(c.worktrees_root())?
+            .join(s(&t, "id"))
+            .join(format!("{index}-{id}"));
         let branch = format!("control/{}/{id}", s(&t, "id"));
         // Record the intended checkout before invoking Git: a failed or timed-out
         // command may still have created it and must not be repeated blindly.

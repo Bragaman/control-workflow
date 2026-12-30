@@ -3868,8 +3868,12 @@ class ControlTests(unittest.TestCase):
         self.assertEqual([c for c in self.calls() if c[:2] == ['workspace', 'close']],
                          [['workspace', 'close', r['workspace']]])
         self.assertFalse(wt.exists())
+        self.assertFalse(wt.parent.exists())
+        self.assertTrue(wt.parent.parent.is_dir())
         self.assertTrue(repo.exists())
+        wt.parent.mkdir()
         self.cli('complete', 'task1')
+        self.assertTrue(wt.parent.is_dir())
         self.assertEqual(sum(c[:2] == ['workspace', 'close'] for c in self.calls()), 1)
 
     def test_complete_workspace_close_unknown_outcome_is_retryable(self):
@@ -3932,7 +3936,7 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(self.cli('complete', 'task1')['status'], 'done')
         self.assertEqual(sum(c[:2] == ['workspace', 'close'] for c in self.calls()), 1)
         self.assertEqual(self.calls(raw=True), before)
-        wt.mkdir(exist_ok=True)
+        wt.mkdir(parents=True)
         (wt / 'new-user-work.txt').write_text('unrelated user work')
         self.assertEqual(self.cli('complete', 'task1')['status'], 'done')
         self.assertEqual(self.calls(raw=True), before)
@@ -4304,12 +4308,115 @@ class ControlTests(unittest.TestCase):
         self.assertIn('worktree_cleanup', problem['error'])
         state = self.cli("run", r["id"])
         self.assertTrue(state["git_completion"]["repositories"][0]["removal_pending"])
+        self.assertTrue(wt.is_dir())
         self.assertFalse(Path(str(self.log) + ".workspace-closed").exists())
         commit = self.git(wt, "rev-parse", "HEAD")
         failure.unlink()
         self.cli("complete", "task1")
         self.assertFalse(wt.exists())
+        self.assertFalse(wt.parent.exists())
         self.assertEqual(self.git(repo, "rev-parse", "HEAD"), commit)
+
+    def configure_worktrees_root(self, root):
+        runtime = self.root / 'bindings/runtime.json'
+        runtime.parent.mkdir(exist_ok=True)
+        runtime.write_text(json.dumps(dict(worktrees_root=str(root))))
+
+    def test_complete_removes_only_empty_parent_under_configured_root(self):
+        root = self.root / 'custom'
+        subdir = self.root / 'subdir'
+        subdir.mkdir()
+        self.configure_worktrees_root(subdir / '..' / 'custom')
+        repo, wt, run = self.code_review()
+        self.assertEqual(wt.parent, root / 'task1')
+        sibling = root / 'task2'
+        sibling.mkdir()
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes')
+        self.assertFalse(wt.parent.exists())
+        self.assertTrue(sibling.is_dir())
+        self.assertTrue(subdir.is_dir())
+
+    def test_complete_checks_links_before_parent_components(self):
+        subdir = self.root / 'subdir'
+        subdir.mkdir()
+        self.configure_worktrees_root(subdir / '..' / 'custom')
+        repo, wt, run = self.code_review()
+        target = self.root / 'other'
+        subdir.rename(target)
+        subdir.symlink_to(target, target_is_directory=True)
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes')
+        self.assertFalse(wt.exists())
+        self.assertTrue(wt.parent.is_dir())
+        self.assertTrue(subdir.is_symlink())
+        self.assertTrue(target.is_dir())
+
+    def test_complete_preserves_unrelated_parent_contents(self):
+        repo, wt, run = self.code_review()
+        note = wt.parent / '.note'
+        note.write_text('other data')
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes')
+        self.assertFalse(wt.exists())
+        self.assertEqual(note.read_text(), 'other data')
+
+    def test_complete_leaves_parent_of_relocated_worktree(self):
+        repo, wt, run = self.code_review()
+        moved = self.root / 'other' / 'task1' / wt.name
+        moved.parent.mkdir(parents=True)
+        self.git(repo, 'worktree', 'move', str(wt), str(moved))
+        path = self.root / 'runs' / run['id'] / 'state.json'
+        state = json.loads(path.read_text())
+        state['worktrees'][0]['path'] = state['cwd'] = str(moved)
+        state['repository_workspace']['path'] = str(moved)
+        path.write_text(json.dumps(state))
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes')
+        self.assertFalse(moved.exists())
+        self.assertTrue(moved.parent.is_dir())
+        self.assertTrue(wt.parent.is_dir())
+
+    def interrupted_removal(self):
+        repo, wt, run = self.code_review()
+        failure = self.fail_worktree_remove(wt)
+        self.cli('complete', 'task1', '--commit-message', 'Save task changes', ok=False)
+        failure.unlink()
+        # Git finished but the process did not checkpoint the removal.
+        self.git(repo, 'worktree', 'remove', str(wt))
+        return wt
+
+    def test_complete_recovers_after_git_removal(self):
+        wt = self.interrupted_removal()
+        result = self.cli('complete', 'task1')
+        self.assertTrue(result['git_completion']['repositories'][0]['removed'])
+        self.assertFalse(wt.parent.exists())
+
+    def test_complete_preserves_replaced_worktrees_root(self):
+        wt = self.interrupted_removal()
+        root = wt.parent.parent
+        target = self.root / 'outside'
+        root.rename(target)
+        root.symlink_to(target, target_is_directory=True)
+        self.cli('complete', 'task1')
+        self.assertTrue(root.is_symlink())
+        self.assertTrue((target / 'task1').is_dir())
+
+    def test_complete_does_not_follow_new_root_alias_to_saved_path(self):
+        wt = self.interrupted_removal()
+        alias = self.root / 'alias'
+        alias.symlink_to(wt.parent.parent, target_is_directory=True)
+        runtime = self.root / 'bindings/runtime.json'
+        runtime.write_text(json.dumps(dict(worktrees_root=str(alias))))
+        # Select the updated bindings explicitly so MCP starts a new session.
+        self.env['CONTROL_PLANE_BINDINGS'] = str(runtime.parent)
+        self.cli('complete', 'task1')
+        self.assertTrue(wt.parent.is_dir())
+
+    def test_complete_preserves_replaced_task_directory(self):
+        wt = self.interrupted_removal()
+        target = self.root / 'outside'
+        wt.parent.rename(target)
+        wt.parent.symlink_to(target, target_is_directory=True)
+        self.cli('complete', 'task1')
+        self.assertTrue(wt.parent.is_symlink())
+        self.assertTrue(target.is_dir())
 
     def test_completed_publication_cleanup_after_main_advances(self):
         repo, wt, run = self.code_review(remote=True, git_mode='main')
@@ -4420,7 +4527,7 @@ class ControlTests(unittest.TestCase):
         self.git(second, 'remote', 'remove', 'origin')
         self.git(second, 'config', 'user.name', 'Test')
         self.git(second, 'config', 'user.email', 'test@example.com')
-        second_wt = self.root / 'second-wt'
+        second_wt = wt.parent / ('1-' + r['id'])
         self.git(second, 'worktree', 'add', '-b', 'feature', str(second_wt))
         (second_wt / '.gitignore').write_text('local.txt\n')
         (second_wt / 'local.txt').write_text('local data')
@@ -4437,6 +4544,7 @@ class ControlTests(unittest.TestCase):
         failure.unlink()
         result = self.cli('complete', 'task1')
         self.assertFalse(second_wt.exists())
+        self.assertFalse(wt.parent.exists())
         self.assertEqual(result['worktree_cleanup']['first_error'], first_error)
         self.assertEqual(len(result['worktree_cleanup']['attempts']), 2)
 

@@ -31,7 +31,7 @@ pub fn location(value: impl AsRef<Path>) -> Result<PathBuf> {
     } else {
         env::current_dir()?.join(expanded)
     };
-    resolve(&abs)
+    resolve(&abs, 40)
 }
 /// Expand user paths without following the final symlink (review artifacts).
 pub fn absolute(value: impl AsRef<Path>) -> Result<PathBuf> {
@@ -49,11 +49,10 @@ pub fn absolute(value: impl AsRef<Path>) -> Result<PathBuf> {
         env::current_dir()?.join(p)
     })
 }
-fn resolve(p: &Path) -> Result<PathBuf> {
-    resolve_depth(p, 0)
+pub(crate) fn location_nofollow(value: impl AsRef<Path>) -> Result<PathBuf> {
+    resolve(&absolute(value)?, 0)
 }
-fn resolve_depth(p: &Path, depth: usize) -> Result<PathBuf> {
-    ensure!(depth <= 40, "Слишком много symlink в пути");
+fn resolve(p: &Path, links_left: usize) -> Result<PathBuf> {
     let mut result = PathBuf::new();
     for component in p.components() {
         match component {
@@ -66,13 +65,14 @@ fn resolve_depth(p: &Path, depth: usize) -> Result<PathBuf> {
                 result.push(name);
                 match fs::symlink_metadata(&result) {
                     Ok(meta) if meta.file_type().is_symlink() => {
+                        ensure!(links_left > 0, "Слишком много symlink в пути");
                         let link = fs::read_link(&result)?;
                         let next = if link.is_absolute() {
                             link
                         } else {
                             result.parent().unwrap().join(link)
                         };
-                        result = resolve_depth(&next, depth + 1)?;
+                        result = resolve(&next, links_left - 1)?;
                     }
                     Ok(_) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -101,6 +101,13 @@ pub fn merge(base: &mut Value, over: &Value) -> Result<()> {
     Ok(())
 }
 impl Context {
+    pub(crate) fn worktrees_root(&self) -> PathBuf {
+        self.machine["worktrees_root"]
+            .as_str()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.join("worktrees"))
+    }
+
     pub fn load(a: &ArgMatches) -> Result<Self> {
         let home = PathBuf::from(env::var("HOME")?);
         let (default_state, default_config) = if cfg!(target_os = "macos") {

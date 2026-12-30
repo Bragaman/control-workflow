@@ -33,6 +33,13 @@ pub fn sweep(_: &Context) -> Result<Value> {
     anyhow::bail!("temp-sweep доступен на Linux")
 }
 
+pub(crate) fn open_dir_nofollow(path: &Path) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    return inspector::open_dir(libc::AT_FDCWD, path, false);
+    #[cfg(target_os = "macos")]
+    Ok(macos::open_dir(path)?)
+}
+
 const OWNER_ENV: &str = "CONTROL_WORKFLOW_TEMP_OWNER";
 const CACHE_DIRS: [&str; 5] = ["cargo", "uv", "xdg", "ruff", "python"];
 

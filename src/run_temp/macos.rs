@@ -51,7 +51,7 @@ fn ensure_idle(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn open_dir(path: &Path) -> io::Result<File> {
+pub(super) fn open_dir(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY)
