@@ -34,7 +34,7 @@ PUBLIC_DOCS = {'docs/guide/' + name for name in (
     'installation.md', 'first-task.md', 'workflow.md', 'settings.md', 'reference.md',
     'assets/control.svg', 'assets/roles.svg', 'assets/lifecycle.svg', 'assets/storage.svg', 'assets/style.css')}
 ALLOWLIST |= {'scripts/agent-retro.py', 'tests/test_retro.py', 'src/review/changes.rs',
-              'src/review/preflight.rs', 'tests/test_review_inputs.py'}
+              'src/review/preflight.rs', 'src/review/storage.rs', 'tests/test_review_inputs.py'}
 ALLOWLIST |= {'tests/test_task_handoff.py', 'src/run_temp/macos.rs', 'tests/test_temp_slots.py'}
 ALLOWLIST |= {'.agents/skills/control-release/SKILL.md', 'scripts/release.py', 'tests/test_release.py'}
 # Only reviewed frames may enter the package and Git history, even with --write-manifest.

@@ -302,6 +302,22 @@
     ]
   },
   {
+    "name": "review-storage",
+    "about": "Проверить зарегистрированные снимки и посчитать повторы. --apply разделяет блоки на Linux и повторно проверяет архив",
+    "options": [
+      {
+        "name": "apply",
+        "flags": ["--apply"],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false
+      }
+    ]
+  },
+  {
     "name": "review-read",
     "options": [
       {
@@ -2019,6 +2035,17 @@
         "multiple": false,
         "boolean": false,
         "integer": false
+      },
+      {
+        "name": "scratch",
+        "flags": ["--scratch"],
+        "required": false,
+        "default": false,
+        "choices": null,
+        "multiple": false,
+        "boolean": true,
+        "integer": false,
+        "help": "Начать команду в TMPDIR слота для распаковки и тестов"
       },
       {
         "name": "command",

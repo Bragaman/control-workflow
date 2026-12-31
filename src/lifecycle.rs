@@ -1801,7 +1801,7 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
     };
     let project = store::ident(s(t, "project"))?;
     Ok(format!(
-        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}{context}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}. {scope}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}. {review}\n\nДо работы прочитай {}. Память при необходимости: memory-list --project {project} --query 'тема' --limit 10 (включает shared).\nПлан: {}. {plan}\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\n\nКоманда панели (из любого cwd): {}\n",
+        "# Задача {}: {}\n\nЦель: {}\n\nКритерии готовности: {}{context}\n\nСостояние панели: {}\nРесурсы программы: {}\nЗапуск: {}\nАдаптер: {}\nПрофиль: {}.\nМодель: {}; reasoning effort: {}.\nПроект: {} ({})\nРабочие деревья: {}. {scope}\nЗавершение Git: {}\nПриёмка: {}.\nПолитика агентского ревью: {}. {review}\n\nДо работы прочитай {}. Память при необходимости: memory-list --project {project} --query 'тема' --limit 10 (включает shared).\nПлан: {}. {plan}\nПредыдущий запуск: {}.\nАртефакты и checkpoint текущего запуска сохраняй в {}.\nСборки и тесты запускай командой панели с temp-exec --run {} -- КОМАНДА. Для временной распаковки добавь --scratch до --. В runs и reviews сохраняй только постоянные результаты.\n\nКоманда панели (из любого cwd): {}\n",
         s(t, "id"),
         s(t, "title"),
         s(t, "goal"),
@@ -1823,6 +1823,7 @@ pub fn assignment_text(c: &Context, r: &Value, t: &Value) -> Result<String> {
         dir.join("plan.md").display(),
         previous,
         dir.display(),
+        s(r, "id"),
         entry_command(c)
     ))
 }

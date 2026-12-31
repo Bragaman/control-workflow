@@ -606,3 +606,141 @@ class ReviewInputs(unittest.TestCase):
         self.assertTrue(self.review_call('finish', *args, '--check-only')['review_inputs_checked'])
         self.assertFalse(result.exists())
         self.assertEqual(self.review_call('finish', *args)['agent_review']['status'], 'pending')
+
+    def test_review_storage_preserves_bytes_modes_and_independent_reads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import os
+        import subprocess
+        import sys
+
+        self.begin()
+        inputs = self.directory / 'proof'
+        inputs.mkdir()
+        a, b = inputs / 'a', inputs / 'b'
+        data = b'\x00\xff' * 8192
+        a.write_bytes(data)
+        b.write_bytes(data)
+        b.chmod(0o700)
+        (inputs / 'link').symlink_to('b')
+        small = [inputs / str(n) for n in (6, 4095, 4096, 4097)]
+        for path in small:
+            path.write_bytes(b'x' * int(path.name))
+        first = self.finish_review('--artifact', str(inputs))
+        a.write_bytes(b'changed')
+        with ThreadPoolExecutor(2) as pool:
+            second, retry = pool.map(lambda _: self.review_call('review-request'), range(2))
+        self.assertEqual(second['id'], retry['id'])
+        self.assertNotEqual(first['version'], second['version'])
+
+        def stored(attempt, path):
+            snapshot = Path(attempt['snapshot'])
+            item = json.loads(snapshot.read_bytes())['manifest']['files'][str(path)]
+            return snapshot.parent / item['blob']
+
+        copies = [stored(first, a), stored(first, b), stored(second, b)]
+        self.assertEqual(len({p.stat().st_ino for p in [a, b, *copies]}), 5)
+        self.assertEqual(stored(second, a).read_bytes(), b'changed')
+        self.assertEqual(stored(first, inputs / 'link').read_bytes(), b'b')
+        before = self.cli('review-storage')
+        self.assertEqual(before['snapshots'], 2)
+        self.assertGreaterEqual(before['duplicate_bytes'], 2 * len(data))
+        if sys.platform == 'linux' and subprocess.check_output(
+                ['stat', '-f', '-c', '%T', inputs], text=True).strip() == 'btrfs':
+            import fcntl
+            import struct
+
+            def first_block(path):
+                # FS_IOC_FIEMAP with FIEMAP_FLAG_SYNC and space for one extent.
+                buf = bytearray(struct.pack('QQ4I', 0, 2**64 - 1, 1, 0, 1, 0) + bytes(56))
+                with path.open('rb') as f:
+                    fcntl.ioctl(f, 0xc020660b, buf)
+                address = struct.unpack_from('Q', buf, 40)[0]
+                self.assertGreater(address, 0)
+                return address
+
+            for path in [b, *small]:
+                self.assertEqual(first_block(stored(first, path)), first_block(stored(second, path)))
+            index = self.root / '.review-blobs.json'
+            hint = json.loads(index.read_bytes())
+            self.assertTrue(any(ready for _, ready in hint.values()))
+            index.unlink()
+            index.symlink_to(b)
+            self.cli('review-storage', '--apply', ok=False)
+            self.assertTrue(index.is_symlink())
+            index.unlink()
+            for _ in range(2):
+                self.assertEqual(self.cli('review-storage', '--apply'), dict(before, applied=True))
+        for p in copies:
+            self.assertEqual(p.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(p.read_bytes(), data)
+        copies[0].write_bytes(b'broken')
+        self.cli('review-storage', '--apply', ok=False)
+        self.review_call('review-read', '--id', first['id'], ok=False)
+        self.assertEqual(self.review_call('review-read', '--id', second['id'])['version'], second['version'])
+        self.assertEqual(copies[1].read_bytes(), data)
+        copies[0].unlink()
+        copies[0].symlink_to(b)
+        self.cli('review-storage', ok=False)
+        copies[0].unlink()
+        os.link(b, copies[0])
+        self.cli('review-storage', ok=False)
+        self.assertEqual(b.read_bytes(), data)
+
+    def test_explicit_historical_read_leaves_previous_run_unchanged(self):
+        self.begin()
+        a = self.finish_review()
+        task = self.root / 'tasks/task1.json'
+        record = json.loads(task.read_text())
+        record['active_run'] = 'another-run'
+        task.write_text(json.dumps(record))
+        ledger = self.directory / 'agent-review.json'
+        original = ledger.read_bytes()
+        self.assertEqual(self.review_call('review-read', '--id', a['id'])['version'], a['version'])
+        self.review_call('review-read', ok=False)
+        self.review_call('review-request', ok=False)
+        self.assertEqual(ledger.read_bytes(), original)
+
+    def test_incomplete_review_scan_never_replaces_index(self):
+        import os
+        import sys
+
+        self.begin()
+        a = self.finish_review()
+        index = self.root / '.review-blobs.json'
+        original = index.read_bytes() if sys.platform == 'linux' else None
+        state = self.directory / 'state.json'
+        ledger = self.directory / 'agent-review.json'
+        before = self.cli('review-storage')
+        self.assertEqual(before['snapshots'], 1)
+
+        def refused(reason):
+            for flag in ([], ['--apply']):
+                with self.subTest(reason=reason, flag=flag):
+                    self.cli('review-storage', *flag, ok=False)
+                    if original is not None:
+                        self.assertEqual(index.read_bytes(), original)
+
+        if os.geteuid() != 0:
+            mode = self.directory.stat().st_mode
+            try:
+                self.directory.chmod(0o600)
+                refused('inaccessible run')
+            finally:
+                self.directory.chmod(mode)
+        saved = state.read_bytes()
+        state.unlink()
+        refused('missing state')
+        state.write_text(json.dumps(dict(json.loads(saved), id='another-run')))
+        refused('wrong run id')
+        state.write_bytes(saved)
+        moved = ledger.rename(ledger.with_suffix('.saved'))
+        ledger.symlink_to(moved)
+        refused('redirected ledger')
+        ledger.unlink()
+        moved.rename(ledger)
+        self.assertEqual(self.cli('review-storage'), before)
+        if original is not None:
+            self.review_call('review-request', '--artifact', str(index), ok=False)
+            self.assertEqual(self.review_call('review-read')['version'], a['version'])
+            if before['files'] == before['unique'] or any(ready for _, ready in json.loads(original).values()):
+                self.assertEqual(self.cli('review-storage', '--apply'), dict(before, applied=True))

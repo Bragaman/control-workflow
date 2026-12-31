@@ -1,5 +1,6 @@
 mod changes;
 mod preflight;
+mod storage;
 
 use crate::{
     args::{s, strings},
@@ -186,6 +187,16 @@ pub fn validate_artifacts(c: &Context, r: &Value) -> Result<()> {
         } else {
             crate::config::location(&path)?
         };
+        ensure!(
+            normalized != c.root.join(storage::INDEX),
+            "Индекс ревью изменяется при создании снимка. Передайте отдельную копию"
+        );
+        let temporary = c.root.join("workflow-temp");
+        ensure!(
+            !(normalized.starts_with(&temporary)
+                || is_directory && temporary.starts_with(&normalized)),
+            "Временные данные не могут быть артефактом ревью. Сохраните постоянный результат в runs"
+        );
         for name in [
             "state.json",
             "launcher.log",
@@ -362,24 +373,27 @@ fn collect_snapshot(
 }
 fn verify(c: &Context, a: &Value) -> Result<Value> {
     let file = Path::new(s(a, "snapshot"));
+    let parent = file
+        .parent()
+        .ok_or_else(|| anyhow!("Нет каталога снимка"))?;
+    ensure!(
+        file.symlink_metadata()?.is_file() && fs::canonicalize(file)? == file,
+        "Неверный путь снимка {}",
+        file.display()
+    );
     let frozen = c.read(file)?;
     ensure!(
         frozen["version"] == a["version"]
             && digest(&canonical(&frozen["manifest"])) == s(a, "version"),
-        "Повреждён манифест снимка"
+        "Повреждён манифест снимка {}",
+        file.display()
     );
-    let parent = fs::canonicalize(file.parent().unwrap())?;
     for item in frozen["manifest"]["files"]
         .as_object()
         .ok_or_else(|| anyhow!("Нет files"))?
         .values()
     {
-        let blob = parent.join(s(item, "blob"));
-        ensure!(
-            fs::canonicalize(&blob)?.starts_with(&parent)
-                && digest(&fs::read(&blob)?) == s(item, "sha256"),
-            "Повреждён blob снимка"
-        );
+        storage::read(parent, item)?;
     }
     Ok(frozen)
 }
@@ -874,6 +888,7 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
         r#"# Независимое ревью
 
 `{} review-read --run {} --id {id}`. Сверь version и сохранённые правила проекта. В agent-review.md прочитай «Объём проверки», «Чтение снимка», «Состав пакета и проверки». {history}
+Для распаковки снимка, сборки и тестов используй `{0} temp-exec --run {1} --slot {id} --scratch -- КОМАНДА`. Рабочий каталог команды — TMPDIR слота. Сохраняй в runs только итог проверки. Не размещай сборки и кэши в runs, reviews или reviewer-evidence.
 Самостоятельно проверь task.goal, все task.acceptance, отчёт, изменения и соседние ветки. При сомнении открой полные правила снимка. Не правь материалы. При нехватке обязательных доказательств верни failed.
 
 Верни JSON с version из entry, status (passed|changes_requested|failed), conclusion и списками строк findings, suggestions, evidence (непустой), limitations. passed допустим без обязательных замечаний и не означает complete, merge или push.
@@ -885,6 +900,10 @@ pub fn request(c: &Context, t: &Value, r: &Value, user_requested: bool) -> Resul
     let a = json!({"id":id,"retry":retry,"version":frozen["version"],"status":"pending","created_at":now(),"packet":packet,"snapshot":dest.join("snapshot.json"),"submission":r["result_revision"].as_u64().unwrap_or(0),"request_user_requested":user_requested});
     data["attempts"].as_array_mut().unwrap().push(a.clone());
     c.save(&review_file(c, r)?, &data)?;
+    #[cfg(target_os = "linux")]
+    if let Err(e) = storage::record(c, &dest, &frozen) {
+        eprintln!("Снимок сохранён, индекс блоков ревью не обновлён: {e:#}");
+    }
     Ok(a)
 }
 fn read_section(c: &Context, a: &Value, prior: &[Value], args: &Value) -> Result<Value> {
@@ -907,11 +926,9 @@ fn read_section(c: &Context, a: &Value, prior: &[Value], args: &Value) -> Result
             let item = m["files"].get(path).ok_or_else(|| {
                 anyhow!("Укажите --path из раздела files (исходный абсолютный путь)")
             })?;
-            let stored = Path::new(s(a, "snapshot"))
-                .parent()
-                .unwrap()
-                .join(s(item, "blob"));
-            let content = String::from_utf8(fs::read(&stored)?).ok();
+            let dir = Path::new(s(a, "snapshot")).parent().unwrap();
+            let stored = dir.join(s(item, "blob"));
+            let content = String::from_utf8(storage::read(dir, item)?).ok();
             let mut out = item.clone();
             core::extend(
                 &mut out,
@@ -966,6 +983,9 @@ fn read_section(c: &Context, a: &Value, prior: &[Value], args: &Value) -> Result
     }
 }
 pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
+    if name == "review-storage" {
+        return storage::compact(c, args["apply"] == true);
+    }
     let mut r = c.read(&c.run_file(s(args, "run"))?)?;
     let mut t = c.task(s(&r, "task"))?;
     if name == "review-release" {
@@ -1060,7 +1080,11 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
         c.save(&review_file(c, &r)?, &history)?;
         return Ok(result);
     }
-    c.current(&t, s(args, "run"))?;
+    // An explicit historical read never expires a lease or changes the current run.
+    let historical = prior_run && name == "review-read" && args["id"].is_string();
+    if !historical {
+        c.current(&t, s(args, "run"))?;
+    }
     if name == "review-request" {
         if !args["artifact"].is_null() {
             ensure!(
@@ -1080,7 +1104,12 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
         }
         return request(c, &t, &r, args["user_requested"] == true);
     }
-    let mut data = load(c, &r)?;
+    let mut data = if historical {
+        ensure!(r["id"] == args["run"], "Неверный ID запуска");
+        c.read(&review_file(c, &r)?)?
+    } else {
+        load(c, &r)?
+    };
     if name == "review-show" {
         let mut view = data.clone();
         if args["latest"] == true {
@@ -1126,7 +1155,9 @@ pub fn handle(c: &Context, name: &str, args: &Value) -> Result<Value> {
         }
         return Ok(view);
     }
-    let attempts = data["attempts"].as_array().unwrap();
+    let attempts = data["attempts"]
+        .as_array()
+        .ok_or_else(|| anyhow!("Нет attempts"))?;
     ensure!(!attempts.is_empty(), "Нет запроса ревью");
     let mut index = attempts.len() - 1;
     if name == "review-read" {

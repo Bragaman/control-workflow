@@ -20,6 +20,7 @@ fn main() {
                 &context,
                 args::s(&values, "run"),
                 values["slot"].as_str().unwrap_or("worker"),
+                values["scratch"] == true,
                 &args::strings(&values["command"]),
             )?);
         }

@@ -41,7 +41,7 @@ pub(crate) fn open_dir_nofollow(path: &Path) -> Result<File> {
 }
 
 const OWNER_ENV: &str = "CONTROL_WORKFLOW_TEMP_OWNER";
-const CACHE_DIRS: [&str; 5] = ["cargo", "uv", "xdg", "ruff", "python"];
+const CACHE_DIRS: [&str; 7] = ["cargo", "pip", "npm", "uv", "xdg", "ruff", "python"];
 
 fn uid() -> u32 {
     unsafe { libc::geteuid() }
@@ -302,7 +302,13 @@ impl Drop for Activity {
     }
 }
 
-pub fn execute(c: &Context, id: &str, slot: &str, argv: &[String]) -> Result<i32> {
+pub fn execute(
+    c: &Context,
+    id: &str,
+    slot: &str,
+    in_scratch: bool,
+    argv: &[String],
+) -> Result<i32> {
     ensure!(!argv.is_empty(), "Укажите команду после --");
     let slot = store::ident(slot)?;
     let (temp, record, activity, cache, scratch, _supervisor) = {
@@ -377,6 +383,9 @@ pub fn execute(c: &Context, id: &str, slot: &str, argv: &[String]) -> Result<i32
         return Err(io::Error::last_os_error().into());
     }
     let mut cmd = Command::new(&argv[0]);
+    if in_scratch {
+        cmd.current_dir(&scratch);
+    }
     cmd.args(&argv[1..])
         .env(OWNER_ENV, s(&record, "token"))
         .env("CONTROL_WORKFLOW_TEMP", &temp.path)
@@ -384,6 +393,9 @@ pub fn execute(c: &Context, id: &str, slot: &str, argv: &[String]) -> Result<i32
         .env("TMP", &scratch)
         .env("TEMP", &scratch)
         .env("CARGO_TARGET_DIR", cache.join("cargo"))
+        .env("CARGO_BUILD_BUILD_DIR", cache.join("cargo"))
+        .env("PIP_CACHE_DIR", cache.join("pip"))
+        .env("npm_config_cache", cache.join("npm"))
         .env("UV_CACHE_DIR", cache.join("uv"))
         .env("XDG_CACHE_HOME", cache.join("xdg"))
         .env("RUFF_CACHE_DIR", cache.join("ruff"))

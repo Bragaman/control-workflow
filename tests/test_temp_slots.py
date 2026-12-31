@@ -78,3 +78,42 @@ class TempSlotTests(unittest.TestCase):
         (scratch / 'special').unlink()
         self.assertEqual(self.cli(*complete)['temporary_cleanup']['status'], 'completed')
         self.assertFalse(scratch.exists())
+
+    def test_scratch_command_and_archive_survive_interrupted_completion(self):
+        run = self.run_ready('--agent-review-policy', 'manual')
+        rid = run['id']
+        directory = self.state / 'runs' / rid
+        self.assertIn(f'temp-exec --run {rid}', (directory / 'assignment.md').read_text())
+        cmd = self.argv('temp-exec', '--run', rid, '--slot', 'review', '--scratch', '--',
+                        sys.executable, '-c', '''
+import os, tempfile
+from pathlib import Path
+assert Path.cwd() == Path(tempfile.gettempdir())
+for name in ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR", "PIP_CACHE_DIR", "npm_config_cache", "UV_CACHE_DIR"):
+    cache = Path(os.environ[name])
+    assert cache.parent.name == "review"
+    (cache / "entry").write_text("cached")
+Path("checkout").mkdir()
+Path("checkout/test").write_text("temporary")
+''')
+        subprocess.run(cmd, check=True, env=self.env, cwd=directory, timeout=10)
+        self.assertFalse((directory / 'checkout').exists())
+        base = self.state / 'workflow-temp' / rid
+        scratch = base / 'scratch/review'
+        report = directory / 'report.md'
+        report.write_text('## Состояние результата\n\nVerified')
+        submit = ('finish', '--run', rid, '--report', str(report))
+        self.rejected(*submit, '--check-only', '--artifact', str(scratch / 'checkout'))
+        self.cli(*submit)
+        attempt = self.cli('review-request', '--run', rid)
+        self.assertIn(f"--slot {attempt['id']} --scratch", Path(attempt['packet']).read_text())
+        self.assertTrue((scratch / 'checkout/test').is_file())
+        self.env['FAKE_CLOSE_FAIL'] = '1'
+        self.rejected('complete', 'one', '--status', 'cancelled')
+        self.assertTrue(base.exists())
+        del self.env['FAKE_CLOSE_FAIL']
+        result = self.cli('complete', 'one', '--status', 'cancelled')
+        self.assertEqual(result['temporary_cleanup']['status'], 'completed')
+        self.assertFalse(base.exists())
+        self.assertTrue(report.is_file())
+        self.assertEqual(self.cli('review-read', '--run', rid)['version'], attempt['version'])
